@@ -60,8 +60,9 @@ Then right-click your KDE panel or desktop → **Add Widgets** → search **Thou
 
 1. **Google Voice SMS-to-Note + Calendar Reminders:**
    * Enable **Google Voice → Settings → Messages → Forward messages to email**.
-   * Create a 16-char **Gmail App Password** at `https://myaccount.google.com/apppasswords`.
-   * Paste your Gmail, App Password, and whitelisted cell number into ThoughtBox **⚙ Settings** and enable polling.
+   * Turn on **2-Step Verification** on your Google account and create a 16-char **Gmail App Password** at `https://myaccount.google.com/apppasswords`.
+   * Paste your Gmail, App Password, and whitelisted cell number into ThoughtBox **⚙ Settings**, enable polling, and click **↻ Poll SMS Now**.
+   * See the full step-by-step guide (including checklist/`#tag`/URL texting tips and troubleshooting): **[Google Voice Setup Guide](docs/GOOGLE_VOICE_SETUP.md)**.
 2. **Gemini AI Auto-Tagging & Link Summaries:**
    * Grab a free API key from `https://aistudio.google.com/apikey` and paste it into **⚙ Settings**.
 3. **Import Existing Google Keep Notes:**
