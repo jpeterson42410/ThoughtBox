@@ -1,0 +1,8 @@
+{
+  "name": "ThoughtBox",
+  "short_name": "ThoughtBox",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d111b",
+  "theme_color": "#0d111b"
+}

@@ -1,0 +1,18 @@
+services:
+  thoughtbox:
+    build: .
+    container_name: thoughtbox
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      - THOUGHTBOX_DB=/data/thoughtbox.db
+      - THOUGHTBOX_PASSWORD=change-me-please
+      # Optional: enforce password login when accessed via a reverse proxy hostname
+      # - THOUGHTBOX_PUBLIC_HOST=thoughtbox.yourdomain.com
+      - TZ=America/New_York
+    volumes:
+      - thoughtbox_data:/data
+
+volumes:
+  thoughtbox_data:

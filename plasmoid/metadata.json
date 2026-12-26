@@ -1,0 +1,18 @@
+{
+  "KPackageStructure": "Plasma/Applet",
+  "KPlugin": {
+    "Id": "org.mylett.thoughtbox",
+    "Name": "ThoughtBox",
+    "Description": "Native Keep + Karakeep + Google Voice SMS notes widget with instant copy & paste",
+    "Version": "1.0.0",
+    "License": "MIT",
+    "Icon": "view-pim-notes",
+    "Authors": [
+      {
+        "Name": "Mylett"
+      }
+    ]
+  },
+  "X-Plasma-MainScript": "contents/ui/main.qml",
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

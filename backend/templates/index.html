@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ThoughtBox</title>
+  <link rel="manifest" href="/static/manifest.webmanifest" />
+  <meta name="theme-color" content="#0d111b" />
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="spark">✦</span>
+      <h1>ThoughtBox</h1>
+      <span id="statusPill" class="pill">Synced</span>
+    </div>
+    <div class="top-actions">
+      <input id="searchInput" type="search" placeholder="Search thoughts, links, #tags..." autocomplete="off" />
+      <button id="archiveToggle" class="btn ghost" title="Show archived">Archive</button>
+      <button id="settingsBtn" class="btn ghost" title="Settings & Import">⚙ Settings</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="composer" id="composer">
+      <input id="newTitle" type="text" placeholder="Title (optional)" />
+      <textarea id="newBody" rows="3" placeholder="Take a note, paste a URL, or start lines with - for a checklist... (Ctrl+Enter to save)"></textarea>
+      <div class="composer-bar">
+        <div class="colors" id="composerColors"></div>
+        <div class="composer-btns">
+          <button id="checklistModeBtn" class="btn ghost small" title="Toggle checklist helper">☑ Checklist</button>
+          <button id="saveNoteBtn" class="btn primary">Save</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="filters" id="filterBar">
+      <button class="chip active" data-filter="all">All</button>
+      <button class="chip" data-filter="pinned">📌 Pinned</button>
+      <button class="chip" data-filter="link">🔗 Links</button>
+      <button class="chip" data-filter="checklist">☑ Lists</button>
+      <div id="tagChips" class="tag-chips"></div>
+    </section>
+
+    <section class="grid" id="notesGrid"></section>
+  </main>
+
+  <!-- Edit Note Modal -->
+  <div id="editModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <input id="editTitle" type="text" placeholder="Title" />
+        <button id="closeEditBtn" class="btn ghost small">✕</button>
+      </div>
+      <textarea id="editBody" rows="6" placeholder="Note text..."></textarea>
+      <div id="editChecklistWrap" class="edit-checklist"></div>
+      <div class="edit-meta">
+        <input id="editTags" type="text" placeholder="Tags (comma-separated)" />
+        <div class="colors" id="editColors"></div>
+      </div>
+      <div class="modal-foot">
+        <div class="left-btns">
+          <button id="editEnrichBtn" class="btn ghost small">✦ AI Tag / Unfurl</button>
+          <button id="editCopyBtn" class="btn ghost small">📋 Copy</button>
+          <button id="editArchiveBtn" class="btn ghost small">Archive</button>
+          <button id="editDeleteBtn" class="btn danger small">Delete</button>
+        </div>
+        <button id="editSaveBtn" class="btn primary">Save Changes</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings & Google Keep Import Modal -->
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <h2>⚙ ThoughtBox Settings</h2>
+        <button id="closeSettingsBtn" class="btn ghost small">✕</button>
+      </div>
+
+      <div class="settings-section">
+        <h3>✦ Gemini AI Auto-Tagging & Summaries</h3>
+        <label class="row-check"><input type="checkbox" id="setGeminiEnabled" /> Enable automatic tagging & link summaries</label>
+        <div class="field-row">
+          <input id="setGeminiKey" type="password" placeholder="Gemini API Key (leave blank to keep current)" />
+          <select id="setGeminiModel">
+            <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (cheapest/fastest)</option>
+            <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+            <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+          </select>
+        </div>
+        <div id="geminiStatus" class="hint"></div>
+      </div>
+
+      <div class="settings-section">
+        <h3>📱 Google Voice SMS & 📅 Calendar Reminders</h3>
+        <p class="hint">Uses your Gmail App Password for both receiving Google Voice texts and sending 1-click Google Calendar reminders.</p>
+        <label class="row-check"><input type="checkbox" id="setGvEnabled" /> Poll Gmail for Google Voice texts</label>
+        <div class="field-row">
+          <input id="setGvEmail" type="email" placeholder="Gmail address receiving Google Voice forwards" />
+          <input id="setGvPass" type="password" placeholder="Gmail 16-char App Password" />
+        </div>
+        <div class="field-row">
+          <input id="setGvSenders" type="text" placeholder="Whitelisted cell number(s), e.g. 9195551234" />
+          <input id="setGvInterval" type="number" min="15" max="600" value="30" placeholder="Poll sec" style="max-width:110px" />
+        </div>
+        <div class="settings-actions">
+          <button id="pollGvBtn" class="btn ghost small">↻ Poll SMS Now</button>
+          <span id="gvStatus" class="hint"></span>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h3>🔒 Remote Access Password</h3>
+        <p class="hint">Required when opening ThoughtBox through Cloudflare Tunnel or a public domain (local LAN & KDE widget stay password-free).</p>
+        <div class="field-row">
+          <input id="setWebPassword" type="password" placeholder="New password (leave blank to keep current)" />
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h3>📥 Import from Google Keep (Google Takeout)</h3>
+        <p class="hint">Export Keep from <strong>takeout.google.com</strong> (select only <em>Keep</em>), then upload the downloaded <code>.zip</code> or any Keep <code>.json</code> file here. Preserves notes, checklists, labels, colors, pins, and links.</p>
+        <div class="field-row">
+          <input id="keepFileInput" type="file" accept=".zip,.json" />
+          <button id="importKeepBtn" class="btn primary small">Import Keep File</button>
+        </div>
+        <div id="importStatus" class="hint"></div>
+      </div>
+
+      <div class="modal-foot">
+        <span id="settingsMsg" class="hint"></span>
+        <button id="saveSettingsBtn" class="btn primary">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Send Google Calendar Reminder Modal -->
+  <div id="taskModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>📅 Send Calendar Reminder</h2>
+        <button id="closeTaskBtn" class="btn ghost small">✕</button>
+      </div>
+      <input id="taskTitle" type="text" placeholder="Reminder title" />
+      <div class="field-row">
+        <input id="taskDate" type="date" />
+        <input id="taskTime" type="time" />
+      </div>
+      <p class="hint">Emails a Google Calendar invite using your saved Gmail App Password — drops straight onto your Google Calendar with a notification.</p>
+      <div class="modal-foot">
+        <span id="taskStatusMsg" class="hint"></span>
+        <button id="sendTaskBtn" class="btn primary">Send Calendar Reminder</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
