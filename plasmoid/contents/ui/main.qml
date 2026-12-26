@@ -10,6 +10,7 @@ PlasmoidItem {
     property var notesList: []
     property var tagsList: []
     property var settingsData: ({})
+    property int unreadCount: 0
     property bool backendOffline: false
     property bool pinnedOpen: false
     property bool showSettings: false
@@ -70,9 +71,33 @@ PlasmoidItem {
             root.backendOffline = false
             root.notesList = data.notes || []
             root.tagsList = data.tags || []
+            root.recomputeUnread()
         }, function() {
             root.backendOffline = true
         })
+    }
+
+    function recomputeUnread() {
+        var lastSeen = plasmoid.configuration.lastSeenAt || ""
+        if (!lastSeen) {
+            // First run: baseline to now so existing notes don't show as unread
+            plasmoid.configuration.lastSeenAt = new Date().toISOString()
+            root.unreadCount = 0
+            return
+        }
+        if (root.expanded) {
+            plasmoid.configuration.lastSeenAt = new Date().toISOString()
+            root.unreadCount = 0
+            return
+        }
+        var cnt = 0
+        for (var i = 0; i < root.notesList.length; i++) {
+            var n = root.notesList[i]
+            if (n.created_at && n.created_at > lastSeen) {
+                cnt++
+            }
+        }
+        root.unreadCount = cnt
     }
 
     function loadSettings() {
@@ -151,15 +176,17 @@ PlasmoidItem {
 
     onExpandedChanged: {
         if (root.expanded) {
+            plasmoid.configuration.lastSeenAt = new Date().toISOString()
+            root.unreadCount = 0
             loadNotes()
             loadSettings()
         }
     }
 
-    // Panel compact representation
+    // Panel compact representation: custom ThoughtBox icon + unread badge only
     compactRepresentation: Item {
-        Layout.minimumWidth: compactRow.implicitWidth + 12
-        Layout.preferredWidth: compactRow.implicitWidth + 12
+        Layout.minimumWidth: compactRow.implicitWidth + 10
+        Layout.preferredWidth: compactRow.implicitWidth + 10
         Layout.fillHeight: true
 
         RowLayout {
@@ -167,17 +194,31 @@ PlasmoidItem {
             anchors.centerIn: parent
             spacing: 4
 
-            Controls.Label {
-                text: "✦"
-                font.pixelSize: 15
-                color: root.backendOffline ? "#ff6b81" : "#00d4ff"
+            Image {
+                source: Qt.resolvedUrl("../images/thoughtbox.svg")
+                sourceSize.width: 22
+                sourceSize.height: 22
+                Layout.preferredWidth: 22
+                Layout.preferredHeight: 22
+                fillMode: Image.PreserveAspectFit
+                opacity: root.backendOffline ? 0.45 : 1.0
             }
-            Controls.Label {
-                text: root.notesList.length > 0 ? String(root.notesList.length) : ""
-                visible: root.notesList.length > 0
-                font.pixelSize: 12
-                font.weight: Font.DemiBold
-                color: Kirigami.Theme.textColor
+
+            Rectangle {
+                visible: root.unreadCount > 0
+                implicitWidth: Math.max(18, unreadLbl.implicitWidth + 8)
+                implicitHeight: 18
+                radius: 9
+                color: "#00f5a0"
+
+                Controls.Label {
+                    id: unreadLbl
+                    anchors.centerIn: parent
+                    text: root.unreadCount > 99 ? "99+" : String(root.unreadCount)
+                    font.pixelSize: 10
+                    font.weight: Font.Bold
+                    color: "#09101b"
+                }
             }
         }
 

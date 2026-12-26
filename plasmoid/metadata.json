@@ -6,7 +6,7 @@
     "Description": "Native Keep + Karakeep + Google Voice SMS notes widget with instant copy & paste",
     "Version": "1.0.0",
     "License": "MIT",
-    "Icon": "view-pim-notes",
+    "Icon": "contents/images/thoughtbox.svg",
     "Authors": [
       {
         "Name": "Mylett"

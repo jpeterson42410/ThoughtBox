@@ -8,5 +8,9 @@
             <label>ThoughtBox Server URL</label>
             <default>http://localhost:8090</default>
         </entry>
+        <entry name="lastSeenAt" type="String">
+            <label>ISO timestamp when ThoughtBox was last opened</label>
+            <default></default>
+        </entry>
     </group>
 </kcfg>
