@@ -4,6 +4,14 @@ A lightweight, self-hosted **Google Keep + Karakeep + SMS-to-Note** inbox with a
 
 Built with **FastAPI + SQLite** in a single tiny container or systemd service — no heavy search engines, no headless browsers, and no Twilio A2P 10DLC carrier fees.
 
+## Screenshots
+
+![ThoughtBox Desktop Web UI](screenshots/web-desktop.png)
+
+<p align="center">
+  <img src="screenshots/web-mobile.png" alt="ThoughtBox Mobile PWA" width="340" />
+</p>
+
 ## Features
 
 * **Google Keep Style:** Fast sticky notes, interactive checklists, color-coded cards, pinning, archiving, and instant search.
