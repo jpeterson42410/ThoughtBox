@@ -94,8 +94,8 @@
       </div>
 
       <div class="settings-section">
-        <h3>📱 Google Voice SMS & 📅 Calendar Reminders</h3>
-        <p class="hint">Uses your Gmail App Password for both receiving Google Voice texts and sending 1-click Google Calendar reminders.</p>
+        <h3>📱 Google Voice SMS-to-Note</h3>
+        <p class="hint">Polls Gmail IMAP for forwarded Google Voice texts from your whitelisted cell number(s).</p>
         <label class="row-check"><input type="checkbox" id="setGvEnabled" /> Poll Gmail for Google Voice texts</label>
         <div class="field-row">
           <input id="setGvEmail" type="email" placeholder="Gmail address receiving Google Voice forwards" />
@@ -109,6 +109,15 @@
           <button id="pollGvBtn" class="btn ghost small">↻ Poll SMS Now</button>
           <span id="gvStatus" class="hint"></span>
         </div>
+      </div>
+
+      <div class="settings-section">
+        <h3>📅 Google Calendar Reminders (Auto-Add Webhook)</h3>
+        <p class="hint">Without a webhook URL, <strong>📅 Remind</strong> opens Google Calendar pre-filled (1 tap Save). Paste a free <strong>Google Apps Script Web App URL</strong> below to add events straight to your Google Calendar automatically.</p>
+        <div class="field-row">
+          <input id="setGcalWebhook" type="url" placeholder="https://script.google.com/macros/s/.../exec (optional)" />
+        </div>
+        <div id="gcalStatus" class="hint"></div>
       </div>
 
       <div class="settings-section">
@@ -148,10 +157,10 @@
         <input id="taskDate" type="date" />
         <input id="taskTime" type="time" />
       </div>
-      <p class="hint">Emails a Google Calendar invite using your saved Gmail App Password — drops straight onto your Google Calendar with a notification.</p>
+      <p id="taskHint" class="hint">Adds this note to Google Calendar with a reminder notification.</p>
       <div class="modal-foot">
         <span id="taskStatusMsg" class="hint"></span>
-        <button id="sendTaskBtn" class="btn primary">Send Calendar Reminder</button>
+        <button id="sendTaskBtn" class="btn primary">Add to Google Calendar</button>
       </div>
     </div>
   </div>

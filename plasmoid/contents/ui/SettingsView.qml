@@ -134,7 +134,7 @@ Controls.ScrollView {
                 spacing: 6
 
                 Controls.Label {
-                    text: "📱 Google Voice SMS & 📅 Calendar Reminders"
+                    text: "📱 Google Voice SMS-to-Note"
                     font.pixelSize: 12
                     font.weight: Font.Bold
                     color: "#00f5a0"
@@ -178,6 +178,42 @@ Controls.ScrollView {
                         color: view.settingsData.gv_last_error ? "#ff6b81" : "#8b98b8"
                         wrapMode: Text.Wrap
                     }
+                }
+            }
+        }
+
+        // Google Calendar Auto-Add Webhook
+        Rectangle {
+            Layout.fillWidth: true
+            color: "#171d2e"
+            border.color: "#2a3552"
+            radius: 10
+            implicitHeight: gcalCol.implicitHeight + 20
+
+            ColumnLayout {
+                id: gcalCol
+                anchors.fill: parent
+                anchors.margins: 10
+                spacing: 6
+
+                Controls.Label {
+                    text: "📅 Google Calendar Auto-Add"
+                    font.pixelSize: 12
+                    font.weight: Font.Bold
+                    color: "#38bdf8"
+                }
+                Controls.Label {
+                    Layout.fillWidth: true
+                    text: "Optional: paste a Google Apps Script Web App URL for instant auto-add (otherwise 📅 Remind opens Google Calendar pre-filled)."
+                    font.pixelSize: 11
+                    color: "#9aa8c7"
+                    wrapMode: Text.Wrap
+                }
+                Controls.TextField {
+                    id: gcalWebhook
+                    Layout.fillWidth: true
+                    text: view.settingsData.gcal_webhook_url || ""
+                    placeholderText: "https://script.google.com/macros/s/.../exec"
                 }
             }
         }
@@ -235,7 +271,8 @@ Controls.ScrollView {
                         gemini_model: gemModel.currentText,
                         gv_enabled: gvEnabled.checked,
                         gv_gmail_address: gvEmail.text.trim(),
-                        gv_allowed_senders: gvSenders.text.trim()
+                        gv_allowed_senders: gvSenders.text.trim(),
+                        gcal_webhook_url: gcalWebhook.text.trim()
                     }
                     if (gemKey.text.trim().length > 0) body.gemini_api_key = gemKey.text.trim()
                     if (gvPass.text.trim().length > 0) body.gv_app_password = gvPass.text.trim()

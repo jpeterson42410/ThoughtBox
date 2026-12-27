@@ -10,6 +10,7 @@ let state = {
   composerColor: "default",
   editingNote: null,
   editColor: "default",
+  gcalWebhookConfigured: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -321,6 +322,13 @@ async function openSettings() {
   $("gvStatus").textContent = s.gv_last_error
     ? `Error: ${s.gv_last_error}`
     : (s.gv_app_password_configured ? `● Ready (${s.gv_ingested_count} SMS imported)` : "○ Add Gmail App Password to enable");
+  state.gcalWebhookConfigured = !!s.gcal_webhook_configured;
+  if ($("setGcalWebhook")) $("setGcalWebhook").value = s.gcal_webhook_url || "";
+  if ($("gcalStatus")) {
+    $("gcalStatus").textContent = s.gcal_webhook_configured
+      ? "● Auto-add enabled via Google Apps Script"
+      : "○ Optional — without this, 📅 Remind opens Google Calendar pre-filled (1 tap Save)";
+  }
   $("importStatus").textContent = "";
   $("settingsMsg").textContent = "";
   $("settingsModal").classList.remove("hidden");
@@ -442,12 +450,21 @@ $("saveSettingsBtn").onclick = async () => {
   };
   if ($("setGeminiKey").value.trim()) body.gemini_api_key = $("setGeminiKey").value.trim();
   if ($("setGvPass").value.trim()) body.gv_app_password = $("setGvPass").value.trim();
+  if ($("setGcalWebhook")) body.gcal_webhook_url = $("setGcalWebhook").value.trim();
   if ($("setWebPassword") && $("setWebPassword").value.trim()) body.web_password = $("setWebPassword").value.trim();
-  await api("/api/settings", {
+  const saved = await api("/api/settings", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  if (saved && saved.settings) {
+    state.gcalWebhookConfigured = !!saved.settings.gcal_webhook_configured;
+    if ($("gcalStatus")) {
+      $("gcalStatus").textContent = state.gcalWebhookConfigured
+        ? "● Auto-add enabled via Google Apps Script"
+        : "○ Optional — without this, 📅 Remind opens Google Calendar pre-filled (1 tap Save)";
+    }
+  }
   $("settingsMsg").textContent = "✓ Settings saved";
   if ($("setWebPassword")) $("setWebPassword").value = "";
   refreshHealth();
@@ -485,9 +502,9 @@ $("importKeepBtn").onclick = async () => {
   }
 };
 
-// Zero-setup Calendar Reminder modal (uses Gmail App Password)
+// Google Calendar Reminder modal (Apps Script auto-add + 1-click Calendar link fallback)
 let taskTargetNote = null;
-function openTaskModal(n) {
+async function openTaskModal(n) {
   taskTargetNote = n;
   const fallbackTitle = n.title || n.link_title || (n.body || "").split("\n")[0].slice(0, 80);
   $("taskTitle").value = fallbackTitle;
@@ -495,13 +512,29 @@ function openTaskModal(n) {
   $("taskDate").value = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
   $("taskTime").value = "";
   $("taskStatusMsg").textContent = "";
+  try {
+    const s = await api("/api/settings");
+    state.gcalWebhookConfigured = !!s.gcal_webhook_configured;
+  } catch {}
+  if ($("taskHint")) {
+    $("taskHint").textContent = state.gcalWebhookConfigured
+      ? "Automatically adds this reminder directly to your Google Calendar with a notification."
+      : "Opens Google Calendar pre-filled (1 tap Save). Add an Apps Script URL in ⚙ Settings for instant background add.";
+  }
+  $("sendTaskBtn").textContent = state.gcalWebhookConfigured
+    ? "Add to Google Calendar"
+    : "Open in Google Calendar";
   $("taskModal").classList.remove("hidden");
 }
 
 $("closeTaskBtn").onclick = () => $("taskModal").classList.add("hidden");
 $("sendTaskBtn").onclick = async () => {
   if (!taskTargetNote) return;
-  $("taskStatusMsg").textContent = "Sending invite to Gmail...";
+  const useLinkFallback = !state.gcalWebhookConfigured;
+  const pendingWin = useLinkFallback ? window.open("", "_blank") : null;
+  $("taskStatusMsg").textContent = useLinkFallback
+    ? "Preparing Google Calendar link..."
+    : "Adding to Google Calendar...";
   try {
     const res = await api(`/api/notes/${taskTargetNote.id}/remind`, {
       method: "POST",
@@ -512,10 +545,23 @@ $("sendTaskBtn").onclick = async () => {
         due_time: $("taskTime").value,
       }),
     });
-    $("taskModal").classList.add("hidden");
-    showToast(`Calendar reminder sent to ${res.sent_to}!`);
-    loadNotes();
+    if (res.mode === "webhook") {
+      if (pendingWin) pendingWin.close();
+      $("taskModal").classList.add("hidden");
+      showToast("✓ Added to Google Calendar!");
+      loadNotes();
+    } else if (res.calendar_url) {
+      if (pendingWin) {
+        pendingWin.location.href = res.calendar_url;
+        $("taskModal").classList.add("hidden");
+        showToast("Opened in Google Calendar — tap Save!");
+      } else {
+        $("taskStatusMsg").innerHTML = `<a href="${res.calendar_url}" target="_blank" rel="noopener" style="color:#00d4ff;font-weight:600">↗ Tap here to Save in Google Calendar</a>`;
+      }
+      loadNotes();
+    }
   } catch (e) {
+    if (pendingWin) pendingWin.close();
     $("taskStatusMsg").textContent = `Error: ${e.message}`;
   }
 };

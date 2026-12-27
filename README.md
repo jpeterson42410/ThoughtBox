@@ -17,7 +17,7 @@ Built with **FastAPI + SQLite** in a single tiny container or systemd service �
 * **Google Keep Style:** Fast sticky notes, interactive checklists, color-coded cards, pinning, archiving, and instant search.
 * **Karakeep Style Link Cards:** Drop or text any URL → automatically fetches page title, description, preview image, and optional **Gemini Flash** 1-sentence summary + auto-tags.
 * **$0 Text-to-Note via Google Voice:** Text your Google Voice number from your phone → Google Voice forwards to Gmail → ThoughtBox polls Gmail IMAP (strictly whitelisting your cell number) and turns texts, checklists, and URLs straight into cards.
-* **Zero-OAuth Calendar Reminders (`📅 Remind`):** Pick a Date & Time on any note → emails a `.ics` calendar invite using your Gmail App Password → lands right on Google Calendar with a phone notification. No Google Cloud Console required.
+* **Google Calendar Reminders (`📅 Remind`):** Pick a Date & Time on any note → opens Google Calendar pre-filled out of the box (1-tap Save), or add a 20-line free **Google Apps Script** URL in Settings for instant automatic background creation with phone notifications — no Google Cloud Console required.
 * **1-Click Google Keep Importer:** Upload your Google Takeout `.zip` (or `.json`) right in Settings — preserves notes, checklists, labels, colors, pins, links, and timestamps without duplicates.
 * **Native KDE Plasma 6 Widget (Pure QML):** Instant open, **Pin Open** button (stays open when switching windows to copy/paste), native Wayland `Ctrl+C`/`Ctrl+V`, **1-click Copy** on every card, and **1-click Paste** in the composer.
 * **Smart Remote Auth:** Password-free on your local LAN / KDE widget, automatically password-protected when accessed over Cloudflare Tunnel or a public domain.
@@ -58,14 +58,17 @@ Then right-click your KDE panel or desktop → **Add Widgets** → search **Thou
 
 ## Optional Integrations (All Configured in Web/Widget Settings)
 
-1. **Google Voice SMS-to-Note + Calendar Reminders:**
+1. **Google Voice SMS-to-Note:**
    * Enable **Google Voice → Settings → Messages → Forward messages to email**.
    * Turn on **2-Step Verification** on your Google account and create a 16-char **Gmail App Password** at `https://myaccount.google.com/apppasswords`.
    * Paste your Gmail, App Password, and whitelisted cell number into ThoughtBox **⚙ Settings**, enable polling, and click **↻ Poll SMS Now**.
    * See the full step-by-step guide (including checklist/`#tag`/URL texting tips and troubleshooting): **[Google Voice Setup Guide](docs/GOOGLE_VOICE_SETUP.md)**.
-2. **Gemini AI Auto-Tagging & Link Summaries:**
+2. **Google Calendar Reminders (`📅 Remind`):**
+   * Works immediately with zero setup (opens Google Calendar pre-filled with 1-tap Save).
+   * For automatic background add straight onto Google Calendar, follow the 60-second **[Google Calendar Apps Script Guide](docs/GOOGLE_CALENDAR_SETUP.md)**.
+3. **Gemini AI Auto-Tagging & Link Summaries:**
    * Grab a free API key from `https://aistudio.google.com/apikey` and paste it into **⚙ Settings**.
-3. **Import Existing Google Keep Notes:**
+4. **Import Existing Google Keep Notes:**
    * Export *Keep* from `https://takeout.google.com` and upload the `.zip` in **⚙ Settings → Import from Google Keep**.
 
 ## License

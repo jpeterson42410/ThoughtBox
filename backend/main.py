@@ -60,6 +60,7 @@ DEFAULT_SETTINGS = {
     "google_refresh_token": "",
     "google_token_expiry": "0",
     "google_timezone": "America/New_York",
+    "gcal_webhook_url": "",
     "web_password_hash": "",
     "session_secret": "",
 }
@@ -754,6 +755,7 @@ class SettingsUpdate(BaseModel):
     google_client_id: Optional[str] = None
     google_client_secret: Optional[str] = None
     google_timezone: Optional[str] = None
+    gcal_webhook_url: Optional[str] = None
     web_password: Optional[str] = None
 
 
@@ -1098,6 +1100,8 @@ async def get_settings():
         "google_connected": bool(s.get("google_refresh_token")),
         "google_client_id": s.get("google_client_id", ""),
         "google_timezone": s.get("google_timezone", "America/New_York"),
+        "gcal_webhook_url": s.get("gcal_webhook_url", ""),
+        "gcal_webhook_configured": bool((s.get("gcal_webhook_url") or "").strip()),
     }
 
 
@@ -1125,6 +1129,8 @@ async def update_settings(payload: SettingsUpdate):
         set_setting("google_client_secret", payload.google_client_secret.strip())
     if payload.google_timezone is not None and payload.google_timezone.strip():
         set_setting("google_timezone", payload.google_timezone.strip())
+    if payload.gcal_webhook_url is not None:
+        set_setting("gcal_webhook_url", payload.gcal_webhook_url.strip())
     if payload.web_password is not None and payload.web_password.strip() != "":
         set_setting("web_password_hash", hashlib.sha256(payload.web_password.strip().encode()).hexdigest())
     return {"ok": True, "settings": await get_settings()}
@@ -1399,6 +1405,41 @@ def _send_calendar_invite_sync(
         smtp.sendmail(gmail_addr, [gmail_addr], msg.as_string())
 
 
+def _build_google_calendar_url(
+    title: str,
+    description: str,
+    due_date: str,
+    parsed_time: Optional[tuple[int, int]],
+    tz_name: str,
+) -> tuple[str, str, str]:
+    """Return (google_calendar_template_url, start_iso_utc, end_iso_utc)."""
+    tz_clean = tz_name or "America/New_York"
+    if parsed_time:
+        hh, mm = parsed_time
+        tz = ZoneInfo(tz_clean)
+        local_start = datetime.strptime(due_date, "%Y-%m-%d").replace(hour=hh, minute=mm, tzinfo=tz)
+        utc_start = local_start.astimezone(timezone.utc)
+        utc_end = utc_start + timedelta(minutes=30)
+        dates_param = f"{utc_start.strftime('%Y%m%dT%H%M%SZ')}/{utc_end.strftime('%Y%m%dT%H%M%SZ')}"
+        start_iso = utc_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+        end_iso = utc_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        d_start = datetime.strptime(due_date, "%Y-%m-%d")
+        d_end = d_start + timedelta(days=1)
+        dates_param = f"{d_start.strftime('%Y%m%d')}/{d_end.strftime('%Y%m%d')}"
+        start_iso = ""
+        end_iso = ""
+
+    params = {
+        "action": "TEMPLATE",
+        "text": title,
+        "dates": dates_param,
+        "details": description[:1500],
+        "ctz": tz_clean,
+    }
+    return f"https://calendar.google.com/calendar/render?{urlencode(params)}", start_iso, end_iso
+
+
 @app.post("/api/notes/{note_id}/remind")
 @app.post("/api/notes/{note_id}/to-task")
 async def note_send_calendar_reminder(note_id: int, payload: NoteToTaskPayload):
@@ -1408,14 +1449,8 @@ async def note_send_calendar_reminder(note_id: int, payload: NoteToTaskPayload):
         raise HTTPException(status_code=404, detail="Note not found")
     note = row_to_dict(row)
     s = get_settings_raw()
-    addr = (s.get("gv_gmail_address") or "").strip()
-    pw = (s.get("gv_app_password") or "").strip().replace(" ", "")
-    tz = s.get("google_timezone", "America/New_York")
-    if not addr or not pw:
-        raise HTTPException(
-            status_code=400,
-            detail="Add your Gmail address & 16-char App Password in Settings first",
-        )
+    tz = s.get("google_timezone", "America/New_York") or "America/New_York"
+    webhook_url = (s.get("gcal_webhook_url") or "").strip()
 
     due_date = (payload.due_date or "").strip()
     if not due_date or not re.match(r"^\d{4}-\d{2}-\d{2}$", due_date):
@@ -1442,12 +1477,49 @@ async def note_send_calendar_reminder(note_id: int, payload: NoteToTaskPayload):
             notes_parts.append("\n".join(f"- {i['text']}" for i in note["items"]))
     desc = "\n\n".join(notes_parts)[:4000]
 
-    try:
-        await asyncio.to_thread(
-            _send_calendar_invite_sync, addr, pw, base_title, desc, due_date, parsed_time, tz
-        )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Gmail send failed: {e}")
+    calendar_url, start_iso, end_iso = _build_google_calendar_url(
+        base_title, desc, due_date, parsed_time, tz
+    )
+
+    mode = "link"
+    event_id = ""
+    if webhook_url:
+        req_body = {
+            "title": base_title,
+            "description": desc,
+            "due_date": due_date,
+            "due_time": f"{parsed_time[0]:02d}:{parsed_time[1]:02d}" if parsed_time else "",
+            "timezone": tz,
+            "all_day": parsed_time is None,
+            "start_iso": start_iso,
+            "end_iso": end_iso,
+        }
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
+                resp = await client.post(webhook_url, json=req_body)
+            if resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Google Apps Script returned HTTP {resp.status_code}",
+                )
+            try:
+                res_json = resp.json()
+            except Exception:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Google Apps Script returned non-JSON (make sure Web App access is set to 'Anyone')",
+                )
+            if isinstance(res_json, dict) and res_json.get("ok") is False:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Apps Script error: {res_json.get('error', 'unknown error')}",
+                )
+            event_id = str(res_json.get("event_id", "")) if isinstance(res_json, dict) else ""
+            mode = "webhook"
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Calendar webhook failed: {e}")
 
     tags = list(note["tags"])
     if "reminder" not in tags:
@@ -1467,7 +1539,9 @@ async def note_send_calendar_reminder(note_id: int, payload: NoteToTaskPayload):
 
     return {
         "ok": True,
-        "sent_to": addr,
+        "mode": mode,
+        "calendar_url": calendar_url,
+        "event_id": event_id,
         "due_date": due_date,
         "due_time": time_label,
     }

@@ -1,8 +1,8 @@
-# Google Voice SMS-to-Note & Calendar Reminders Setup
+# Google Voice SMS-to-Note Setup
 
 ThoughtBox lets you **text notes, checklists, and links straight from your phone for $0/month** — no Twilio account, no A2P 10DLC registration, and no paid webhooks.
 
-It works by polling Gmail IMAP for unread emails forwarded from **Google Voice** (`txt.voice.google.com`), filtering strictly by your whitelisted phone number(s). The same Gmail App Password also powers **1-click Google Calendar reminders (`📅 Remind`)** on every note.
+It works by polling Gmail IMAP for unread emails forwarded from **Google Voice** (`txt.voice.google.com`), filtering strictly by your whitelisted phone number(s).
 
 ---
 
@@ -67,11 +67,9 @@ ThoughtBox automatically formats incoming texts based on what you send:
 
 ---
 
-## Bonus: Zero-OAuth Google Calendar Reminders (`📅 Remind`)
+## Bonus: Google Calendar Reminders (`📅 Remind`)
 
-Once your Gmail address and App Password are saved, you can click **📅 Remind** on any ThoughtBox card, pick a **Date** (and optional **Time**), and click **Send Calendar Reminder**.
-
-ThoughtBox emails a standard `.ics` calendar invite to your own Gmail address over SMTP (`smtp.gmail.com:465`), which drops straight onto **Google Calendar** with a phone notification — no Google Cloud Console or OAuth setup required.
+Every card also has a **📅 Remind** button — it opens Google Calendar pre-filled out of the box, or adds events automatically via a tiny free Google Apps Script webhook. See **[Google Calendar Setup](GOOGLE_CALENDAR_SETUP.md)**.
 
 ---
 

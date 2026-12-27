@@ -483,7 +483,9 @@ PlasmoidItem {
 
                     Controls.Label {
                         Layout.fillWidth: true
-                        text: "Uses your saved Gmail App Password to drop an invite straight onto Google Calendar."
+                        text: root.settingsData.gcal_webhook_configured
+                            ? "Automatically adds this reminder directly to your Google Calendar."
+                            : "Opens Google Calendar pre-filled (1 click Save). Add an Apps Script URL in ⚙ Settings for instant background add."
                         font.pixelSize: 11
                         color: "#8b98b8"
                         wrapMode: Text.Wrap
@@ -504,7 +506,7 @@ PlasmoidItem {
                         Layout.fillWidth: true
                         Item { Layout.fillWidth: true }
                         Controls.Button {
-                            text: "Send Calendar Reminder"
+                            text: root.settingsData.gcal_webhook_configured ? "Add to Google Calendar" : "Open in Google Calendar"
                             highlighted: true
                             font.pixelSize: 12
                             implicitHeight: 30
@@ -517,7 +519,12 @@ PlasmoidItem {
                                     due_time: taskTimeField.text.trim()
                                 }, function(resp) {
                                     root.taskTargetNote = null
-                                    root.showToast("Calendar invite sent to " + resp.sent_to + "!")
+                                    if (resp.mode === "webhook") {
+                                        root.showToast("✓ Added to Google Calendar!")
+                                    } else if (resp.calendar_url) {
+                                        Qt.openUrlExternally(resp.calendar_url)
+                                        root.showToast("Opened in Google Calendar!")
+                                    }
                                     root.loadNotes()
                                 }, function(err) {
                                     root.taskStatusMsg = err
