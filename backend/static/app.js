@@ -30,6 +30,16 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function safeHttpUrl(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+  } catch {
+    return "";
+  }
+}
+
 function renderSwatches(containerId, activeColor, onPick) {
   const el = $(containerId);
   el.innerHTML = "";
@@ -39,7 +49,10 @@ function renderSwatches(containerId, activeColor, onPick) {
     b.className = "swatch" + (c === activeColor ? " active" : "");
     b.dataset.color = c;
     b.title = c;
-    b.onclick = () => onPick(c);
+    b.onclick = () => {
+      el.querySelectorAll(".swatch").forEach((s) => s.classList.toggle("active", s.dataset.color === c));
+      onPick(c);
+    };
     el.appendChild(b);
   });
 }
@@ -122,25 +135,31 @@ function renderGrid() {
     pinBtn.style.opacity = n.pinned ? "1" : "0.45";
     pinBtn.onclick = async (e) => {
       e.stopPropagation();
-      await api(`/api/notes/${n.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pinned: !n.pinned }),
-      });
-      loadNotes();
+      try {
+        await api(`/api/notes/${n.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pinned: !n.pinned }),
+        });
+        await loadNotes();
+      } catch (err) {
+        showToast(`Pin failed: ${err.message}`);
+      }
     };
     head.append(title, pinBtn);
     if (title.textContent || n.pinned) card.appendChild(head);
 
-    if (n.url) {
+    const safeLinkUrl = safeHttpUrl(n.url);
+    if (safeLinkUrl) {
       const a = document.createElement("a");
       a.className = "link-box";
-      a.href = n.url;
+      a.href = safeLinkUrl;
       a.target = "_blank";
-      a.rel = "noopener";
-      if (n.link_image) {
+      a.rel = "noopener noreferrer";
+      const safeImgUrl = safeHttpUrl(n.link_image);
+      if (safeImgUrl) {
         const img = document.createElement("img");
-        img.src = n.link_image;
+        img.src = safeImgUrl;
         img.loading = "lazy";
         img.onerror = () => img.remove();
         a.appendChild(img);
@@ -189,12 +208,17 @@ function renderGrid() {
         cb.checked = !!it.done;
         cb.onchange = async () => {
           const updated = n.items.map((x, i) => (i === idx ? { ...x, done: cb.checked } : x));
-          await api(`/api/notes/${n.id}`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ items: updated }),
-          });
-          loadNotes();
+          try {
+            await api(`/api/notes/${n.id}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ items: updated }),
+            });
+            await loadNotes();
+          } catch (err) {
+            cb.checked = !cb.checked;
+            showToast(`Update failed: ${err.message}`);
+          }
         };
         const sp = document.createElement("span");
         sp.textContent = it.text;
@@ -251,16 +275,20 @@ async function saveNewNote() {
   const title = $("newTitle").value.trim();
   const body = $("newBody").value.trim();
   if (!title && !body) return;
-  await api("/api/notes", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title, body, color: state.composerColor, source: "web" }),
-  });
-  $("newTitle").value = "";
-  $("newBody").value = "";
-  showToast("Saved to ThoughtBox");
-  await loadNotes();
-  setTimeout(loadNotes, 2500); // pick up async URL unfurl / Gemini tags
+  try {
+    await api("/api/notes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, body, color: state.composerColor, source: "web" }),
+    });
+    $("newTitle").value = "";
+    $("newBody").value = "";
+    showToast("Saved to ThoughtBox");
+    await loadNotes();
+    setTimeout(() => loadNotes().catch(() => {}), 2500); // pick up async URL unfurl / Gemini tags
+  } catch (err) {
+    showToast(`Save failed: ${err.message}`);
+  }
 }
 
 function renderEditChecklist(items) {
@@ -292,9 +320,18 @@ function renderEditChecklist(items) {
   wrap.appendChild(add);
 }
 
+let deleteConfirmTimer = null;
+function resetDeleteBtn() {
+  clearTimeout(deleteConfirmTimer);
+  const btn = $("editDeleteBtn");
+  btn.dataset.armed = "0";
+  btn.textContent = "Delete";
+}
+
 function openEdit(n) {
   state.editingNote = JSON.parse(JSON.stringify(n));
   state.editColor = n.color || "default";
+  resetDeleteBtn();
   $("editTitle").value = n.title || "";
   $("editBody").value = n.body || "";
   $("editTags").value = (n.tags || []).join(", ");
@@ -302,7 +339,6 @@ function openEdit(n) {
   renderEditChecklist(state.editingNote.items || []);
   renderSwatches("editColors", state.editColor, (c) => {
     state.editColor = c;
-    renderSwatches("editColors", state.editColor, arguments.callee);
   });
   $("editModal").classList.remove("hidden");
 }
@@ -350,10 +386,6 @@ async function refreshHealth() {
 // Wire events
 renderSwatches("composerColors", state.composerColor, (c) => {
   state.composerColor = c;
-  renderSwatches("composerColors", state.composerColor, (c2) => {
-    state.composerColor = c2;
-    document.querySelectorAll("#composerColors .swatch").forEach((s) => s.classList.toggle("active", s.dataset.color === c2));
-  });
 });
 
 $("saveNoteBtn").onclick = saveNewNote;
@@ -389,55 +421,86 @@ document.querySelectorAll("#filterBar > .chip").forEach((btn) => {
   };
 });
 
-$("closeEditBtn").onclick = () => $("editModal").classList.add("hidden");
+$("closeEditBtn").onclick = () => {
+  resetDeleteBtn();
+  $("editModal").classList.add("hidden");
+};
 $("editCopyBtn").onclick = () => state.editingNote && copyText(state.editingNote);
 $("editSaveBtn").onclick = async () => {
   if (!state.editingNote) return;
   const tags = $("editTags").value.split(",").map((s) => s.trim()).filter(Boolean);
   const items = (state.editingNote.items || []).filter((i) => i.text.trim());
-  await api(`/api/notes/${state.editingNote.id}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      title: $("editTitle").value.trim(),
-      body: $("editBody").value,
-      tags,
-      items,
-      color: state.editColor,
-    }),
-  });
-  $("editModal").classList.add("hidden");
-  showToast("Updated");
-  loadNotes();
+  try {
+    await api(`/api/notes/${state.editingNote.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: $("editTitle").value.trim(),
+        body: $("editBody").value,
+        tags,
+        items,
+        color: state.editColor,
+      }),
+    });
+    resetDeleteBtn();
+    $("editModal").classList.add("hidden");
+    showToast("Updated");
+    await loadNotes();
+  } catch (err) {
+    showToast(`Save failed: ${err.message}`);
+  }
 };
 $("editArchiveBtn").onclick = async () => {
   if (!state.editingNote) return;
-  await api(`/api/notes/${state.editingNote.id}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ archived: !state.editingNote.archived }),
-  });
-  $("editModal").classList.add("hidden");
-  showToast(state.editingNote.archived ? "Restored" : "Archived");
-  loadNotes();
+  try {
+    await api(`/api/notes/${state.editingNote.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ archived: !state.editingNote.archived }),
+    });
+    resetDeleteBtn();
+    $("editModal").classList.add("hidden");
+    showToast(state.editingNote.archived ? "Restored" : "Archived");
+    await loadNotes();
+  } catch (err) {
+    showToast(`Archive failed: ${err.message}`);
+  }
 };
 $("editDeleteBtn").onclick = async () => {
-  if (!state.editingNote || !confirm("Delete this note permanently?")) return;
-  await api(`/api/notes/${state.editingNote.id}`, { method: "DELETE" });
-  $("editModal").classList.add("hidden");
-  showToast("Deleted");
-  loadNotes();
+  if (!state.editingNote) return;
+  const btn = $("editDeleteBtn");
+  if (btn.dataset.armed !== "1") {
+    btn.dataset.armed = "1";
+    btn.textContent = "Tap again to delete";
+    clearTimeout(deleteConfirmTimer);
+    deleteConfirmTimer = setTimeout(resetDeleteBtn, 3500);
+    return;
+  }
+  try {
+    await api(`/api/notes/${state.editingNote.id}`, { method: "DELETE" });
+    resetDeleteBtn();
+    $("editModal").classList.add("hidden");
+    showToast("Deleted");
+    await loadNotes();
+  } catch (err) {
+    showToast(`Delete failed: ${err.message}`);
+  }
 };
 $("editEnrichBtn").onclick = async () => {
   if (!state.editingNote) return;
   showToast("Running AI tag / URL unfurl...");
-  await api(`/api/notes/${state.editingNote.id}/enrich`, { method: "POST" });
-  $("editModal").classList.add("hidden");
-  showToast("Enriched!");
-  loadNotes();
+  try {
+    await api(`/api/notes/${state.editingNote.id}/enrich`, { method: "POST" });
+    resetDeleteBtn();
+    $("editModal").classList.add("hidden");
+    showToast("Enriched!");
+    await loadNotes();
+  } catch (err) {
+    showToast(`Enrich failed: ${err.message}`);
+  }
 };
 
-$("settingsBtn").onclick = openSettings;
+$("settingsBtn").onclick = () => openSettings().catch((err) => showToast(`Settings error: ${err.message}`));
 $("closeSettingsBtn").onclick = () => $("settingsModal").classList.add("hidden");
 $("saveSettingsBtn").onclick = async () => {
   const body = {
@@ -452,23 +515,27 @@ $("saveSettingsBtn").onclick = async () => {
   if ($("setGvPass").value.trim()) body.gv_app_password = $("setGvPass").value.trim();
   if ($("setGcalWebhook")) body.gcal_webhook_url = $("setGcalWebhook").value.trim();
   if ($("setWebPassword") && $("setWebPassword").value.trim()) body.web_password = $("setWebPassword").value.trim();
-  const saved = await api("/api/settings", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (saved && saved.settings) {
-    state.gcalWebhookConfigured = !!saved.settings.gcal_webhook_configured;
-    if ($("gcalStatus")) {
-      $("gcalStatus").textContent = state.gcalWebhookConfigured
-        ? "● Auto-add enabled via Google Apps Script"
-        : "○ Optional — without this, 📅 Remind opens Google Calendar pre-filled (1 tap Save)";
+  try {
+    const saved = await api("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (saved && saved.settings) {
+      state.gcalWebhookConfigured = !!saved.settings.gcal_webhook_configured;
+      if ($("gcalStatus")) {
+        $("gcalStatus").textContent = state.gcalWebhookConfigured
+          ? "● Auto-add enabled via Google Apps Script"
+          : "○ Optional — without this, 📅 Remind opens Google Calendar pre-filled (1 tap Save)";
+      }
     }
+    $("settingsMsg").textContent = "✓ Settings saved";
+    if ($("setWebPassword")) $("setWebPassword").value = "";
+    refreshHealth();
+    showToast("Settings saved");
+  } catch (err) {
+    $("settingsMsg").textContent = `Error: ${err.message}`;
   }
-  $("settingsMsg").textContent = "✓ Settings saved";
-  if ($("setWebPassword")) $("setWebPassword").value = "";
-  refreshHealth();
-  showToast("Settings saved");
 };
 
 $("pollGvBtn").onclick = async () => {
@@ -551,14 +618,24 @@ $("sendTaskBtn").onclick = async () => {
       showToast("✓ Added to Google Calendar!");
       loadNotes();
     } else if (res.calendar_url) {
-      if (pendingWin) {
-        pendingWin.location.href = res.calendar_url;
+      const safeCalUrl = safeHttpUrl(res.calendar_url);
+      if (pendingWin && safeCalUrl) {
+        pendingWin.location.href = safeCalUrl;
         $("taskModal").classList.add("hidden");
         showToast("Opened in Google Calendar — tap Save!");
-      } else {
-        $("taskStatusMsg").innerHTML = `<a href="${res.calendar_url}" target="_blank" rel="noopener" style="color:#00d4ff;font-weight:600">↗ Tap here to Save in Google Calendar</a>`;
+      } else if (safeCalUrl) {
+        const msgEl = $("taskStatusMsg");
+        msgEl.textContent = "";
+        const link = document.createElement("a");
+        link.href = safeCalUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.style.color = "#00d4ff";
+        link.style.fontWeight = "600";
+        link.textContent = "↗ Tap here to Save in Google Calendar";
+        msgEl.appendChild(link);
       }
-      loadNotes();
+      loadNotes().catch(() => {});
     }
   } catch (e) {
     if (pendingWin) pendingWin.close();
@@ -566,6 +643,6 @@ $("sendTaskBtn").onclick = async () => {
   }
 };
 
-loadNotes();
+loadNotes().catch(() => {});
 refreshHealth();
-setInterval(loadNotes, 30000);
+setInterval(() => loadNotes().catch(() => {}), 30000);

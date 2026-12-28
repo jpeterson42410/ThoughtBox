@@ -21,7 +21,6 @@ PlasmoidItem {
     property string composerColor: "default"
     property var editingNote: null
     property var taskTargetNote: null
-    property var googleTaskLists: ([{ id: "@default", title: "My Tasks (Default)" }])
     property string taskStatusMsg: ""
     property string editColor: "default"
     property string toastText: ""
@@ -107,14 +106,6 @@ PlasmoidItem {
         }, function() {
             root.backendOffline = true
         })
-    }
-
-    function loadGoogleLists() {
-        api.getJson("/api/google/lists", function(resp) {
-            if (resp.lists && resp.lists.length > 0) {
-                root.googleTaskLists = resp.lists
-            }
-        }, function() {})
     }
 
     function todayDateStr() {

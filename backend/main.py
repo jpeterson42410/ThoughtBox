@@ -1,26 +1,25 @@
 import asyncio
+import base64
 import email
 import hashlib
 import hmac
 import html
 import imaplib
 import io
+import ipaddress
 import json
 import os
 import re
 import secrets
-import smtplib
+import socket
 import sqlite3
-import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse
+from urllib.parse import urlencode, urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -31,7 +30,14 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+try:
+    from cryptography.fernet import Fernet, InvalidToken
+except ImportError:  # pragma: no cover - optional fallback if cryptography unavailable
+    Fernet = None  # type: ignore
+    InvalidToken = Exception  # type: ignore
+
 BASE_DIR = Path(__file__).resolve().parent
+APP_VERSION = "1.1.0"
 DB_PATH = Path(os.environ.get("THOUGHTBOX_DB", str(BASE_DIR / "data" / "thoughtbox.db")))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
@@ -54,22 +60,122 @@ DEFAULT_SETTINGS = {
     "gv_last_error": "",
     "gv_ingested_count": "0",
     "inbound_token": "",
-    "google_client_id": "",
-    "google_client_secret": "",
-    "google_access_token": "",
-    "google_refresh_token": "",
-    "google_token_expiry": "0",
     "google_timezone": "America/New_York",
     "gcal_webhook_url": "",
     "web_password_hash": "",
     "session_secret": "",
 }
 
-GOOGLE_REDIRECT_URI = "http://localhost:8090/api/google/callback"
-GOOGLE_SCOPES = (
-    "https://www.googleapis.com/auth/tasks "
-    "https://www.googleapis.com/auth/calendar.events"
-)
+ENCRYPTED_SETTING_KEYS = {
+    "gemini_api_key",
+    "gv_app_password",
+    "gcal_webhook_url",
+    "inbound_token",
+}
+ENC_PREFIX = "enc:v1:"
+SCRYPT_PREFIX = "scrypt$"
+MAX_UNFURL_BYTES = 256_000
+MAX_UNFURL_REDIRECTS = 5
+
+
+def _get_fernet() -> Optional[Any]:
+    if Fernet is None:
+        return None
+    env_key = os.environ.get("THOUGHTBOX_SECRET_KEY", "").strip()
+    if env_key:
+        raw = hashlib.sha256(env_key.encode("utf-8")).digest()
+        return Fernet(base64.urlsafe_b64encode(raw))
+    key_path = DB_PATH.parent / ".thoughtbox.key"
+    if key_path.exists():
+        key_bytes = key_path.read_bytes().strip()
+    else:
+        key_bytes = Fernet.generate_key()
+        key_path.write_bytes(key_bytes)
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+    return Fernet(key_bytes)
+
+
+def _encrypt_secret(value: str) -> str:
+    if not value:
+        return ""
+    if value.startswith(ENC_PREFIX):
+        return value
+    f = _get_fernet()
+    if f is None:
+        return value
+    return ENC_PREFIX + f.encrypt(value.encode("utf-8")).decode("ascii")
+
+
+def _decrypt_secret(value: str) -> str:
+    if not value or not value.startswith(ENC_PREFIX):
+        return value
+    f = _get_fernet()
+    if f is None:
+        return ""
+    token = value[len(ENC_PREFIX):].encode("ascii")
+    try:
+        return f.decrypt(token).decode("utf-8")
+    except InvalidToken:
+        return ""
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"{SCRYPT_PREFIX}{salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> tuple[bool, bool]:
+    """Return (is_valid, needs_rehash). Supports salted scrypt and legacy SHA-256."""
+    if not stored_hash or not password:
+        return False, False
+    if stored_hash.startswith(SCRYPT_PREFIX):
+        parts = stored_hash.split("$")
+        if len(parts) != 3:
+            return False, False
+        try:
+            salt = bytes.fromhex(parts[1])
+            expected = bytes.fromhex(parts[2])
+        except ValueError:
+            return False, False
+        dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=len(expected))
+        return hmac.compare_digest(dk, expected), False
+    # Backwards-compatible legacy unsalted SHA-256 check (signals caller to upgrade)
+    legacy = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    if hmac.compare_digest(legacy, stored_hash):
+        return True, True
+    return False, False
+
+
+def _validate_public_url(url: str) -> tuple[bool, str]:
+    """Reject non-HTTP(S) schemes and private/loopback/link-local IP targets (SSRF protection)."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False, "Invalid URL"
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False, "Only http/https URLs are allowed"
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        return False, "Local hostnames are not allowed"
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False, "Could not resolve hostname"
+    if not infos:
+        return False, "No DNS records for host"
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False, "Invalid IP address"
+        if not ip_obj.is_global or ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified:
+            return False, "Non-public IP addresses are not allowed"
+    return True, ""
 
 
 def now_iso() -> str:
@@ -134,11 +240,21 @@ def init_db() -> None:
             )
         pw_row = conn.execute("SELECT value FROM settings WHERE key='web_password_hash'").fetchone()
         if not pw_row or not pw_row["value"]:
-            default_pw = os.environ.get("THOUGHTBOX_PASSWORD", "thoughtbox")
-            conn.execute(
-                "UPDATE settings SET value=? WHERE key='web_password_hash'",
-                (hashlib.sha256(default_pw.encode()).hexdigest(),),
-            )
+            env_pw = os.environ.get("THOUGHTBOX_PASSWORD", "").strip()
+            if env_pw and env_pw != "change-me-please":
+                conn.execute(
+                    "UPDATE settings SET value=? WHERE key='web_password_hash'",
+                    (hash_password(env_pw),),
+                )
+        # Transparently encrypt any legacy plaintext secrets already stored in SQLite
+        if _get_fernet() is not None:
+            for skey in ENCRYPTED_SETTING_KEYS:
+                srow = conn.execute("SELECT value FROM settings WHERE key=?", (skey,)).fetchone()
+                if srow and srow["value"] and not srow["value"].startswith(ENC_PREFIX):
+                    conn.execute(
+                        "UPDATE settings SET value=? WHERE key=?",
+                        (_encrypt_secret(srow["value"]), skey),
+                    )
         # Seed a welcome note only on brand-new DB
         count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
         if count == 0:
@@ -176,15 +292,19 @@ def get_settings_raw() -> dict[str, str]:
         rows = conn.execute("SELECT key, value FROM settings").fetchall()
     out = dict(DEFAULT_SETTINGS)
     for r in rows:
-        out[r["key"]] = r["value"]
+        val = r["value"]
+        if r["key"] in ENCRYPTED_SETTING_KEYS:
+            val = _decrypt_secret(val)
+        out[r["key"]] = val
     return out
 
 
 def set_setting(key: str, value: str) -> None:
+    stored = _encrypt_secret(value) if key in ENCRYPTED_SETTING_KEYS else value
     with get_db() as conn:
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, value),
+            (key, stored),
         )
         conn.commit()
 
@@ -273,14 +393,38 @@ async def unfurl_url(url: str) -> dict[str, str]:
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=8.0) as client:
-            resp = await client.get(url, headers=headers)
-            if resp.status_code >= 400:
+        current_url = url
+        async with httpx.AsyncClient(follow_redirects=False, timeout=8.0) as client:
+            resp = None
+            body_chunks: list[bytes] = []
+            for _ in range(MAX_UNFURL_REDIRECTS + 1):
+                ok, _reason = await asyncio.to_thread(_validate_public_url, current_url)
+                if not ok:
+                    return meta
+                async with client.stream("GET", current_url, headers=headers) as stream_resp:
+                    if stream_resp.status_code in (301, 302, 303, 307, 308):
+                        loc = stream_resp.headers.get("location", "")
+                        if not loc:
+                            return meta
+                        current_url = urljoin(current_url, loc)
+                        continue
+                    if stream_resp.status_code >= 400:
+                        return meta
+                    ctype = stream_resp.headers.get("content-type", "")
+                    if "html" not in ctype.lower():
+                        return meta
+                    total = 0
+                    async for chunk in stream_resp.aiter_bytes():
+                        body_chunks.append(chunk)
+                        total += len(chunk)
+                        if total >= MAX_UNFURL_BYTES:
+                            break
+                    resp = stream_resp
+                    break
+            if resp is None:
                 return meta
-            ctype = resp.headers.get("content-type", "")
-            if "html" not in ctype.lower():
-                return meta
-            soup = BeautifulSoup(resp.text[:250_000], "html.parser")
+            raw_html = b"".join(body_chunks)[:MAX_UNFURL_BYTES].decode("utf-8", errors="replace")
+            soup = BeautifulSoup(raw_html, "html.parser")
 
             def pick_meta(*attrs: tuple[str, str]) -> str:
                 for k, v in attrs:
@@ -300,6 +444,8 @@ async def unfurl_url(url: str) -> dict[str, str]:
             img = pick_meta(("property", "og:image"), ("name", "twitter:image"))
             if img:
                 img = urljoin(str(resp.url), img)
+                if urlparse(img).scheme.lower() not in ("http", "https"):
+                    img = ""
 
             for bad in soup(["script", "style", "noscript", "svg", "nav", "footer"]):
                 bad.decompose()
@@ -327,7 +473,9 @@ async def call_gemini_enrich(
     if not api_key:
         return None
     model = (model or "gemini-2.5-flash-lite").strip()
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    if not re.match(r"^[a-zA-Z0-9._-]+$", model):
+        return None
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
     content_parts = []
     if title:
@@ -361,7 +509,11 @@ async def call_gemini_enrich(
     }
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(endpoint, json=payload)
+            resp = await client.post(
+                endpoint,
+                json=payload,
+                headers={"x-goog-api-key": api_key},
+            )
             if resp.status_code != 200:
                 return None
             data = resp.json()
@@ -669,7 +821,7 @@ async def lifespan(_app: FastAPI):
         task.cancel()
 
 
-app = FastAPI(title="ThoughtBox", lifespan=lifespan)
+app = FastAPI(title="ThoughtBox", version=APP_VERSION, lifespan=lifespan)
 
 SESSION_COOKIE = "tb_session"
 
@@ -700,7 +852,18 @@ async def public_auth_middleware(request: Request, call_next):
         return await call_next(request)
 
     s = get_settings_raw()
-    expected = _make_session_token(s.get("session_secret", ""), s.get("web_password_hash", ""))
+    pw_hash = s.get("web_password_hash", "")
+    if not pw_hash:
+        if path.startswith("/api/"):
+            return JSONResponse(
+                {"detail": "Remote access password is not configured. Set THOUGHTBOX_PASSWORD or configure it locally in Settings."},
+                status_code=503,
+            )
+        return HTMLResponse(
+            "<h1>Remote Access Not Configured</h1><p>Set <code>THOUGHTBOX_PASSWORD</code> or configure a Remote Access Password locally in Settings before exposing ThoughtBox publicly.</p>",
+            status_code=503,
+        )
+    expected = _make_session_token(s.get("session_secret", ""), pw_hash)
     cookie_val = request.cookies.get(SESSION_COOKIE, "")
     if cookie_val and hmac.compare_digest(cookie_val, expected):
         return await call_next(request)
@@ -709,11 +872,26 @@ async def public_auth_middleware(request: Request, call_next):
         return JSONResponse({"detail": "Authentication required"}, status_code=401)
     return RedirectResponse("/login", status_code=302)
 
+
+_cors_env = os.environ.get("THOUGHTBOX_CORS_ORIGINS", "").strip()
+_cors_origins = (
+    [o.strip() for o in _cors_env.split(",") if o.strip()]
+    if _cors_env
+    else [
+        "http://localhost",
+        "https://localhost",
+        "capacitor://localhost",
+        "http://localhost:8090",
+        "http://127.0.0.1:8090",
+    ]
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
@@ -752,8 +930,6 @@ class SettingsUpdate(BaseModel):
     gv_app_password: Optional[str] = None
     gv_allowed_senders: Optional[str] = None
     gv_poll_seconds: Optional[int] = None
-    google_client_id: Optional[str] = None
-    google_client_secret: Optional[str] = None
     google_timezone: Optional[str] = None
     gcal_webhook_url: Optional[str] = None
     web_password: Optional[str] = None
@@ -761,10 +937,6 @@ class SettingsUpdate(BaseModel):
 
 class LoginPayload(BaseModel):
     password: str
-
-
-class GoogleExchangePayload(BaseModel):
-    code_or_url: str
 
 
 class NoteToTaskPayload(BaseModel):
@@ -837,27 +1009,43 @@ async def login_page():
     return HTMLResponse(LOGIN_HTML)
 
 
+def _is_https_request(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return request.url.scheme == "https" or proto == "https"
+
+
 @app.post("/api/auth/login")
-async def api_login(payload: LoginPayload, response: Response):
+async def api_login(payload: LoginPayload, request: Request, response: Response):
     s = get_settings_raw()
-    cand = hashlib.sha256((payload.password or "").encode()).hexdigest()
     expected_hash = s.get("web_password_hash", "")
-    if not expected_hash or not hmac.compare_digest(cand, expected_hash):
+    if not expected_hash:
+        raise HTTPException(status_code=503, detail="Remote access password not configured")
+    valid, needs_rehash = verify_password(payload.password or "", expected_hash)
+    if not valid:
         raise HTTPException(status_code=401, detail="Invalid password")
+    if needs_rehash:
+        expected_hash = hash_password(payload.password)
+        set_setting("web_password_hash", expected_hash)
     tok = _make_session_token(s.get("session_secret", ""), expected_hash)
     response.set_cookie(
         key=SESSION_COOKIE,
         value=tok,
         max_age=30 * 24 * 3600,
         httponly=True,
+        secure=_is_https_request(request),
         samesite="lax",
     )
     return {"ok": True}
 
 
 @app.post("/api/auth/logout")
-async def api_logout(response: Response):
-    response.delete_cookie(SESSION_COOKIE)
+async def api_logout(request: Request, response: Response):
+    response.delete_cookie(
+        SESSION_COOKIE,
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="lax",
+    )
     return {"ok": True}
 
 
@@ -869,6 +1057,7 @@ async def health():
     return {
         "ok": True,
         "service": "thoughtbox",
+        "version": APP_VERSION,
         "active_notes": cnt,
         "gemini_configured": bool(s.get("gemini_api_key")),
         "gv_enabled": s.get("gv_enabled") == "1",
@@ -928,7 +1117,8 @@ async def list_notes(
 
 @app.post("/api/notes")
 async def create_note(payload: NoteCreate, bg: BackgroundTasks):
-    body = (payload.body or "").strip()
+    raw_body = (payload.body or "").strip()
+    body = raw_body
     title = (payload.title or "").strip()
     items = payload.items if payload.items is not None else []
     url = (payload.url or "").strip() or extract_url(body)
@@ -947,7 +1137,7 @@ async def create_note(payload: NoteCreate, bg: BackgroundTasks):
         kind = "checklist" if items else ("link" if url else "note")
 
     tags = []
-    for t in (payload.tags or []) + extract_hashtags(title + " " + body):
+    for t in (payload.tags or []) + extract_hashtags(title + " " + raw_body):
         clean = re.sub(r"[^a-z0-9-]", "", str(t).lower().strip())
         if clean and clean not in tags:
             tags.append(clean)
@@ -1096,12 +1286,10 @@ async def get_settings():
         "gv_last_poll": s.get("gv_last_poll", ""),
         "gv_last_error": s.get("gv_last_error", ""),
         "gv_ingested_count": int(s.get("gv_ingested_count", "0") or 0),
-        "google_configured": bool(s.get("google_client_id") and s.get("google_client_secret")),
-        "google_connected": bool(s.get("google_refresh_token")),
-        "google_client_id": s.get("google_client_id", ""),
         "google_timezone": s.get("google_timezone", "America/New_York"),
         "gcal_webhook_url": s.get("gcal_webhook_url", ""),
         "gcal_webhook_configured": bool((s.get("gcal_webhook_url") or "").strip()),
+        "web_password_configured": bool(s.get("web_password_hash")),
     }
 
 
@@ -1123,16 +1311,20 @@ async def update_settings(payload: SettingsUpdate):
         set_setting("gv_allowed_senders", payload.gv_allowed_senders.strip())
     if payload.gv_poll_seconds is not None:
         set_setting("gv_poll_seconds", str(max(15, min(600, payload.gv_poll_seconds))))
-    if payload.google_client_id is not None and payload.google_client_id.strip() != "":
-        set_setting("google_client_id", payload.google_client_id.strip())
-    if payload.google_client_secret is not None and payload.google_client_secret.strip() != "":
-        set_setting("google_client_secret", payload.google_client_secret.strip())
     if payload.google_timezone is not None and payload.google_timezone.strip():
         set_setting("google_timezone", payload.google_timezone.strip())
     if payload.gcal_webhook_url is not None:
-        set_setting("gcal_webhook_url", payload.gcal_webhook_url.strip())
+        clean_hook = payload.gcal_webhook_url.strip()
+        if clean_hook:
+            parsed_hook = urlparse(clean_hook)
+            if parsed_hook.scheme.lower() != "https":
+                raise HTTPException(status_code=400, detail="Calendar webhook URL must use https://")
+            ok_hook, reason_hook = await asyncio.to_thread(_validate_public_url, clean_hook)
+            if not ok_hook:
+                raise HTTPException(status_code=400, detail=f"Invalid webhook URL: {reason_hook}")
+        set_setting("gcal_webhook_url", clean_hook)
     if payload.web_password is not None and payload.web_password.strip() != "":
-        set_setting("web_password_hash", hashlib.sha256(payload.web_password.strip().encode()).hexdigest())
+        set_setting("web_password_hash", hash_password(payload.web_password.strip()))
     return {"ok": True, "settings": await get_settings()}
 
 
@@ -1296,7 +1488,7 @@ async def import_google_keep(file: UploadFile = File(...)):
 
 
 # ---------------------------------------------------------------------------
-# Zero-Setup Google Calendar Reminder via Gmail App Password (.ics invite)
+# Google Calendar Reminder (Apps Script auto-add + 1-click Calendar URL)
 # ---------------------------------------------------------------------------
 
 def _parse_time_hhmm(raw: str) -> Optional[tuple[int, int]]:
@@ -1316,93 +1508,6 @@ def _parse_time_hhmm(raw: str) -> Optional[tuple[int, int]]:
     if not (0 <= hh <= 23 and 0 <= mm <= 59):
         return None
     return hh, mm
-
-
-def _ics_escape(s: str) -> str:
-    return (
-        (s or "")
-        .replace("\\", "\\\\")
-        .replace(";", "\\;")
-        .replace(",", "\\,")
-        .replace("\r\n", "\\n")
-        .replace("\n", "\\n")
-    )
-
-
-def _send_calendar_invite_sync(
-    gmail_addr: str,
-    app_password: str,
-    title: str,
-    description: str,
-    due_date: str,
-    parsed_time: Optional[tuple[int, int]],
-    tz_name: str,
-) -> None:
-    uid = f"{uuid.uuid4()}@thoughtbox.local"
-    dtstamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-
-    if parsed_time:
-        hh, mm = parsed_time
-        tz = ZoneInfo(tz_name or "America/New_York")
-        local_start = datetime.strptime(due_date, "%Y-%m-%d").replace(hour=hh, minute=mm, tzinfo=tz)
-        utc_start = local_start.astimezone(timezone.utc)
-        utc_end = utc_start + timedelta(minutes=30)
-        dt_lines = (
-            f"DTSTART:{utc_start.strftime('%Y%m%dT%H%M%SZ')}\r\n"
-            f"DTEND:{utc_end.strftime('%Y%m%dT%H%M%SZ')}\r\n"
-        )
-        alarm_trigger = "-PT0M"
-    else:
-        d_start = datetime.strptime(due_date, "%Y-%m-%d")
-        d_end = d_start + timedelta(days=1)
-        dt_lines = (
-            f"DTSTART;VALUE=DATE:{d_start.strftime('%Y%m%d')}\r\n"
-            f"DTEND;VALUE=DATE:{d_end.strftime('%Y%m%d')}\r\n"
-        )
-        alarm_trigger = "-PT15M"
-
-    ics = (
-        "BEGIN:VCALENDAR\r\n"
-        "PRODID:-//ThoughtBox//Calendar Reminder//EN\r\n"
-        "VERSION:2.0\r\n"
-        "CALSCALE:GREGORIAN\r\n"
-        "METHOD:REQUEST\r\n"
-        "BEGIN:VEVENT\r\n"
-        f"UID:{uid}\r\n"
-        f"DTSTAMP:{dtstamp}\r\n"
-        f"{dt_lines}"
-        f"SUMMARY:{_ics_escape(title)}\r\n"
-        f"DESCRIPTION:{_ics_escape(description)}\r\n"
-        f"ORGANIZER;CN=ThoughtBox:mailto:{gmail_addr}\r\n"
-        f"ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN={gmail_addr}:mailto:{gmail_addr}\r\n"
-        "STATUS:CONFIRMED\r\n"
-        "SEQUENCE:0\r\n"
-        "BEGIN:VALARM\r\n"
-        "ACTION:DISPLAY\r\n"
-        f"DESCRIPTION:{_ics_escape(title)}\r\n"
-        f"TRIGGER:{alarm_trigger}\r\n"
-        "END:VALARM\r\n"
-        "END:VEVENT\r\n"
-        "END:VCALENDAR\r\n"
-    )
-
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"Reminder: {title}"
-    msg["From"] = f"ThoughtBox <{gmail_addr}>"
-    msg["To"] = gmail_addr
-
-    plain = f"{title}\nDate: {due_date}" + (f" {parsed_time[0]:02d}:{parsed_time[1]:02d}" if parsed_time else " (All day)")
-    if description:
-        plain += f"\n\n{description}"
-    msg.attach(MIMEText(plain, "plain", "utf-8"))
-
-    cal_part = MIMEText(ics, "calendar;method=REQUEST", "utf-8")
-    cal_part.add_header("Content-Disposition", "inline; filename=\"reminder.ics\"")
-    msg.attach(cal_part)
-
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
-        smtp.login(gmail_addr, app_password)
-        smtp.sendmail(gmail_addr, [gmail_addr], msg.as_string())
 
 
 def _build_google_calendar_url(
@@ -1484,6 +1589,10 @@ async def note_send_calendar_reminder(note_id: int, payload: NoteToTaskPayload):
     mode = "link"
     event_id = ""
     if webhook_url:
+        parsed_hook = urlparse(webhook_url)
+        ok_hook, reason_hook = await asyncio.to_thread(_validate_public_url, webhook_url)
+        if parsed_hook.scheme.lower() != "https" or not ok_hook:
+            raise HTTPException(status_code=400, detail=f"Invalid calendar webhook URL: {reason_hook or 'must be https://'}")
         req_body = {
             "title": base_title,
             "description": desc,
