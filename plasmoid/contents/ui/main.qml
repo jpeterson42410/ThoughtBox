@@ -923,6 +923,7 @@ PlasmoidItem {
                             delegate: NoteCard {
                                 Layout.fillWidth: true
                                 note: modelData
+                                baseUrl: api.baseUrl
                                 onCopyRequested: (txt) => root.copyToClipboard(txt)
                                 onPinToggled: (nid, p) => {
                                     api.patchJson("/api/notes/" + nid, { pinned: p }, function() { root.loadNotes() })

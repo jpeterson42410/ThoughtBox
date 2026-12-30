@@ -1,7 +1,7 @@
 %global upstream_name ThoughtBox
 
 Name:           thoughtbox
-Version:        1.1.0
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        Self-hosted notes, bookmarks, and SMS inbox widget for KDE Plasma 6
 License:        MIT
@@ -38,5 +38,8 @@ python3 -m json.tool %{buildroot}%{_datadir}/plasma/plasmoids/org.mylett.thought
 %{_datadir}/plasma/plasmoids/org.mylett.thoughtbox/
 
 %changelog
+* Wed Dec 30 2026 Jpeterson42410 <Jpeterson42410@users.noreply.github.com> - 1.2.0-1
+- Add file & image attachment support to Plasma widget and backend (v1.2.0)
+
 * Wed Dec 30 2026 Jpeterson42410 <Jpeterson42410@users.noreply.github.com> - 1.1.0-1
 - Initial Fedora COPR RPM package for ThoughtBox

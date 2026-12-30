@@ -8,12 +8,31 @@ let state = {
   archived: false,
   q: "",
   composerColor: "default",
+  stagedFiles: [],
   editingNote: null,
   editColor: "default",
   gcalWebhookConfigured: false,
+  emailIngestAddress: "",
 };
 
 const $ = (id) => document.getElementById(id);
+
+function fmtBytes(bytes) {
+  const b = Number(bytes || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${Math.round(b / 1024)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function openLightbox(att) {
+  const dlUrl = `${att.url}?download=1&name=${encodeURIComponent(att.filename || "image")}`;
+  $("lightboxTitle").textContent = `${att.filename || "Image"} (${fmtBytes(att.size)})`;
+  $("lightboxImg").src = att.url;
+  $("lightboxOpen").href = att.url;
+  $("lightboxDownload").href = dlUrl;
+  $("lightboxDownload").setAttribute("download", att.filename || "image");
+  $("lightboxModal").classList.remove("hidden");
+}
 
 function showToast(msg) {
   const t = $("toast");
@@ -86,7 +105,7 @@ async function loadNotes() {
   if (state.activeTag) params.set("tag", state.activeTag);
   if (state.archived) params.set("archived", "1");
   if (state.filter === "pinned") params.set("pinned_only", "1");
-  if (state.filter === "link" || state.filter === "checklist") params.set("kind", state.filter);
+  if (state.filter === "link" || state.filter === "checklist" || state.filter === "file") params.set("kind", state.filter);
 
   const data = await api(`/api/notes?${params.toString()}`);
   state.notes = data.notes || [];
@@ -190,6 +209,48 @@ function renderGrid() {
       card.appendChild(ai);
     }
 
+    if (n.attachments && n.attachments.length) {
+      const attWrap = document.createElement("div");
+      attWrap.className = "card-attachments";
+      const imgs = n.attachments.filter((a) => a.is_image);
+      const others = n.attachments.filter((a) => !a.is_image);
+
+      if (imgs.length) {
+        const imgGrid = document.createElement("div");
+        imgGrid.className = "att-img-grid";
+        imgs.forEach((a) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "att-img-btn";
+          btn.title = `${a.filename} (${fmtBytes(a.size)}) — click to enlarge`;
+          btn.onclick = () => openLightbox(a);
+          const img = document.createElement("img");
+          img.src = a.url;
+          img.alt = a.filename || "image";
+          img.loading = "lazy";
+          btn.appendChild(img);
+          imgGrid.appendChild(btn);
+        });
+        attWrap.appendChild(imgGrid);
+      }
+
+      others.forEach((a) => {
+        const link = document.createElement("a");
+        link.className = "att-file";
+        link.href = `${a.url}?download=1&name=${encodeURIComponent(a.filename || "file")}`;
+        link.download = a.filename || "file";
+        const nm = document.createElement("span");
+        nm.className = "att-file-name";
+        nm.textContent = `📄 ${a.filename || "file"}`;
+        const sz = document.createElement("span");
+        sz.className = "att-file-size";
+        sz.textContent = fmtBytes(a.size);
+        link.append(nm, sz);
+        attWrap.appendChild(link);
+      });
+      card.appendChild(attWrap);
+    }
+
     if (n.body) {
       const body = document.createElement("div");
       body.className = "card-body";
@@ -244,7 +305,8 @@ function renderGrid() {
     foot.className = "card-foot";
     const time = document.createElement("span");
     time.className = "card-time";
-    time.textContent = `${n.source === "sms" ? "📱 " : ""}${fmtDate(n.updated_at)}`;
+    const srcIcon = n.source === "sms" ? "📱 " : (n.source === "email" ? "✉️ " : "");
+    time.textContent = `${srcIcon}${fmtDate(n.updated_at)}`;
 
     const actions = document.createElement("div");
     actions.className = "card-actions";
@@ -271,16 +333,75 @@ function renderGrid() {
   });
 }
 
+function renderStagedFiles() {
+  const wrap = $("composerFiles");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  if (!state.stagedFiles.length) {
+    wrap.classList.add("hidden");
+    return;
+  }
+  wrap.classList.remove("hidden");
+  state.stagedFiles.forEach((file, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "staged-chip";
+    if (file.type && file.type.startsWith("image/")) {
+      const img = document.createElement("img");
+      img.src = URL.createObjectURL(file);
+      img.onload = () => URL.revokeObjectURL(img.src);
+      chip.appendChild(img);
+    }
+    const nm = document.createElement("span");
+    nm.className = "fname";
+    nm.textContent = file.name || "file";
+    const sz = document.createElement("span");
+    sz.className = "fsize";
+    sz.textContent = fmtBytes(file.size);
+    const del = document.createElement("button");
+    del.type = "button";
+    del.textContent = "✕";
+    del.title = "Remove";
+    del.onclick = () => {
+      state.stagedFiles.splice(idx, 1);
+      renderStagedFiles();
+    };
+    chip.append(nm, sz, del);
+    wrap.appendChild(chip);
+  });
+}
+
+function addStagedFiles(fileList) {
+  if (!fileList || !fileList.length) return;
+  for (const f of fileList) {
+    if (f && f.size >= 0) state.stagedFiles.push(f);
+  }
+  renderStagedFiles();
+}
+
 async function saveNewNote() {
   const title = $("newTitle").value.trim();
   const body = $("newBody").value.trim();
-  if (!title && !body) return;
+  const files = state.stagedFiles;
+  if (!title && !body && !files.length) return;
   try {
-    await api("/api/notes", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title, body, color: state.composerColor, source: "web" }),
-    });
+    if (files.length) {
+      const fd = new FormData();
+      fd.append("title", title);
+      fd.append("body", body);
+      fd.append("color", state.composerColor);
+      fd.append("source", "web");
+      files.forEach((f) => fd.append("files", f, f.name || "upload"));
+      showToast("Uploading...");
+      await api("/api/notes/upload", { method: "POST", body: fd });
+      state.stagedFiles = [];
+      renderStagedFiles();
+    } else {
+      await api("/api/notes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, body, color: state.composerColor, source: "web" }),
+      });
+    }
     $("newTitle").value = "";
     $("newBody").value = "";
     showToast("Saved to ThoughtBox");
@@ -328,6 +449,53 @@ function resetDeleteBtn() {
   btn.textContent = "Delete";
 }
 
+function renderEditAttachments(note) {
+  const wrap = $("editAttachmentsWrap");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  const atts = (note && note.attachments) || [];
+  if (!atts.length) return;
+  atts.forEach((a) => {
+    const row = document.createElement("div");
+    row.className = "edit-att-row";
+    if (a.is_image) {
+      const img = document.createElement("img");
+      img.src = a.url;
+      img.alt = a.filename || "image";
+      img.style.cursor = "zoom-in";
+      img.onclick = () => openLightbox(a);
+      row.appendChild(img);
+    }
+    const meta = document.createElement("span");
+    meta.className = "att-meta";
+    meta.textContent = `${a.is_image ? "🖼 " : "📄 "}${a.filename} (${fmtBytes(a.size)})`;
+    const dl = document.createElement("a");
+    dl.className = "btn ghost small";
+    dl.textContent = "⬇";
+    dl.title = "Download";
+    dl.href = `${a.url}?download=1&name=${encodeURIComponent(a.filename || "file")}`;
+    dl.download = a.filename || "file";
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn ghost small";
+    del.textContent = "✕";
+    del.title = "Remove attachment";
+    del.onclick = async () => {
+      try {
+        const res = await api(`/api/notes/${note.id}/attachments/${a.id}`, { method: "DELETE" });
+        state.editingNote = res.note;
+        renderEditAttachments(state.editingNote);
+        loadNotes();
+        showToast("Attachment removed");
+      } catch (err) {
+        showToast(`Remove failed: ${err.message}`);
+      }
+    };
+    row.append(meta, dl, del);
+    wrap.appendChild(row);
+  });
+}
+
 function openEdit(n) {
   state.editingNote = JSON.parse(JSON.stringify(n));
   state.editColor = n.color || "default";
@@ -337,6 +505,7 @@ function openEdit(n) {
   $("editTags").value = (n.tags || []).join(", ");
   $("editArchiveBtn").textContent = n.archived ? "Unarchive" : "Archive";
   renderEditChecklist(state.editingNote.items || []);
+  renderEditAttachments(state.editingNote);
   renderSwatches("editColors", state.editColor, (c) => {
     state.editColor = c;
   });
@@ -355,9 +524,15 @@ async function openSettings() {
   $("setGvPass").value = "";
   $("setGvSenders").value = s.gv_allowed_senders || "";
   $("setGvInterval").value = s.gv_poll_seconds || 30;
+  if ($("setEmailIngestEnabled")) $("setEmailIngestEnabled").checked = s.email_ingest_enabled !== false;
+  if ($("setEmailSenders")) $("setEmailSenders").value = s.email_allowed_senders || "";
+  state.emailIngestAddress = s.email_ingest_address || "";
+  if ($("emailIngestAddr")) {
+    $("emailIngestAddr").textContent = state.emailIngestAddress || "Save your Gmail address first";
+  }
   $("gvStatus").textContent = s.gv_last_error
     ? `Error: ${s.gv_last_error}`
-    : (s.gv_app_password_configured ? `● Ready (${s.gv_ingested_count} SMS imported)` : "○ Add Gmail App Password to enable");
+    : (s.gv_app_password_configured ? `● Ready (${s.gv_ingested_count} SMS/emails imported)` : "○ Add Gmail App Password to enable");
   state.gcalWebhookConfigured = !!s.gcal_webhook_configured;
   if ($("setGcalWebhook")) $("setGcalWebhook").value = s.gcal_webhook_url || "";
   if ($("gcalStatus")) {
@@ -389,6 +564,91 @@ renderSwatches("composerColors", state.composerColor, (c) => {
 });
 
 $("saveNoteBtn").onclick = saveNewNote;
+$("attachBtn").onclick = () => $("newFilesInput").click();
+$("newFilesInput").onchange = (e) => {
+  addStagedFiles(e.target.files);
+  e.target.value = "";
+};
+
+const composerEl = $("composer");
+composerEl.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  composerEl.classList.add("drag-over");
+});
+composerEl.addEventListener("dragleave", (e) => {
+  if (!composerEl.contains(e.relatedTarget)) composerEl.classList.remove("drag-over");
+});
+composerEl.addEventListener("drop", (e) => {
+  e.preventDefault();
+  composerEl.classList.remove("drag-over");
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+    addStagedFiles(e.dataTransfer.files);
+  }
+});
+
+window.addEventListener("paste", (e) => {
+  const anyModalOpen = !$("editModal").classList.contains("hidden")
+    || !$("settingsModal").classList.contains("hidden")
+    || !$("taskModal").classList.contains("hidden");
+  if (anyModalOpen) return;
+  const items = e.clipboardData && e.clipboardData.items;
+  if (!items) return;
+  const pastedFiles = [];
+  for (const it of items) {
+    if (it.kind === "file") {
+      const f = it.getAsFile();
+      if (f) {
+        let named = f;
+        if (!f.name || f.name === "image.png") {
+          const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+          const ext = (f.type && f.type.split("/")[1]) || "png";
+          named = new File([f], `screenshot-${ts}.${ext}`, { type: f.type || "image/png" });
+        }
+        pastedFiles.push(named);
+      }
+    }
+  }
+  if (pastedFiles.length) {
+    addStagedFiles(pastedFiles);
+    showToast(`Attached ${pastedFiles.length} file(s) from clipboard`);
+  }
+});
+
+$("closeLightboxBtn").onclick = () => $("lightboxModal").classList.add("hidden");
+$("lightboxModal").onclick = (e) => {
+  if (e.target === $("lightboxModal")) $("lightboxModal").classList.add("hidden");
+};
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") $("lightboxModal").classList.add("hidden");
+});
+
+$("editAttachBtn").onclick = () => $("editAddFileInput").click();
+$("editAddFileInput").onchange = async (e) => {
+  if (!state.editingNote || !e.target.files || !e.target.files.length) return;
+  const fd = new FormData();
+  for (const f of e.target.files) fd.append("files", f, f.name || "file");
+  e.target.value = "";
+  showToast("Uploading attachment...");
+  try {
+    const res = await api(`/api/notes/${state.editingNote.id}/attachments`, { method: "POST", body: fd });
+    state.editingNote = res.note;
+    renderEditAttachments(state.editingNote);
+    loadNotes();
+    showToast("Attachment added");
+  } catch (err) {
+    showToast(`Upload failed: ${err.message}`);
+  }
+};
+
+if ($("copyEmailAddrBtn")) {
+  $("copyEmailAddrBtn").onclick = () => {
+    if (!state.emailIngestAddress) return;
+    navigator.clipboard.writeText(state.emailIngestAddress).then(
+      () => showToast("Copied ThoughtBox email address"),
+      () => showToast("Copy failed")
+    );
+  };
+}
 $("newBody").addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === "Enter") saveNewNote();
 });
@@ -510,6 +770,8 @@ $("saveSettingsBtn").onclick = async () => {
     gv_gmail_address: $("setGvEmail").value.trim(),
     gv_allowed_senders: $("setGvSenders").value.trim(),
     gv_poll_seconds: parseInt($("setGvInterval").value, 10) || 30,
+    email_ingest_enabled: $("setEmailIngestEnabled") ? $("setEmailIngestEnabled").checked : true,
+    email_allowed_senders: $("setEmailSenders") ? $("setEmailSenders").value.trim() : "",
   };
   if ($("setGeminiKey").value.trim()) body.gemini_api_key = $("setGeminiKey").value.trim();
   if ($("setGvPass").value.trim()) body.gv_app_password = $("setGvPass").value.trim();
@@ -522,6 +784,10 @@ $("saveSettingsBtn").onclick = async () => {
       body: JSON.stringify(body),
     });
     if (saved && saved.settings) {
+      state.emailIngestAddress = saved.settings.email_ingest_address || "";
+      if ($("emailIngestAddr")) {
+        $("emailIngestAddr").textContent = state.emailIngestAddress || "Save your Gmail address first";
+      }
       state.gcalWebhookConfigured = !!saved.settings.gcal_webhook_configured;
       if ($("gcalStatus")) {
         $("gcalStatus").textContent = state.gcalWebhookConfigured
@@ -543,7 +809,7 @@ $("pollGvBtn").onclick = async () => {
   try {
     const res = await api("/api/gv/poll", { method: "POST" });
     $("gvStatus").textContent = res.ok
-      ? `✓ Checked — imported ${res.ingested} new text(s)`
+      ? `✓ Checked — imported ${res.ingested} new item(s)`
       : `Error: ${res.error}`;
     if (res.ingested > 0) loadNotes();
   } catch (e) {

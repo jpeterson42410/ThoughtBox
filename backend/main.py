@@ -8,15 +8,18 @@ import imaplib
 import io
 import ipaddress
 import json
+import mimetypes
 import os
 import re
 import secrets
 import socket
 import sqlite3
+import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlencode, urljoin, urlparse
@@ -24,9 +27,9 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -37,9 +40,13 @@ except ImportError:  # pragma: no cover - optional fallback if cryptography unav
     InvalidToken = Exception  # type: ignore
 
 BASE_DIR = Path(__file__).resolve().parent
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 DB_PATH = Path(os.environ.get("THOUGHTBOX_DB", str(BASE_DIR / "data" / "thoughtbox.db")))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+UPLOAD_DIR = Path(os.environ.get("THOUGHTBOX_UPLOADS", str(DB_PATH.parent / "uploads")))
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB per file
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif", ".heic", ".heif"}
 
 URL_RE = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
 HASHTAG_RE = re.compile(r"(?:^|\s)#([a-zA-Z0-9_-]{2,32})")
@@ -59,6 +66,9 @@ DEFAULT_SETTINGS = {
     "gv_last_poll": "",
     "gv_last_error": "",
     "gv_ingested_count": "0",
+    "email_ingest_enabled": "1",
+    "email_ingest_tag": "thoughtbox",
+    "email_allowed_senders": "",
     "inbound_token": "",
     "google_timezone": "America/New_York",
     "gcal_webhook_url": "",
@@ -207,6 +217,7 @@ def init_db() -> None:
                 link_domain TEXT NOT NULL DEFAULT '',
                 ai_summary TEXT NOT NULL DEFAULT '',
                 tags_json TEXT NOT NULL DEFAULT '[]',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
                 color TEXT NOT NULL DEFAULT 'default',
                 pinned INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0,
@@ -227,6 +238,10 @@ def init_db() -> None:
             );
             """
         )
+        # Safe schema migration for existing DBs
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(notes)").fetchall()}
+        if "attachments_json" not in cols:
+            conn.execute("ALTER TABLE notes ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v)
@@ -347,6 +362,77 @@ def parse_checklist_from_text(body: str) -> tuple[list[dict[str, Any]], str]:
     return items, ""
 
 
+def _safe_filename(raw: str) -> str:
+    base = os.path.basename((raw or "").strip().replace("\\", "/"))
+    base = re.sub(r"[^\w.\- ()]+", "_", base).strip(" ._")
+    return base[:140] or "attachment"
+
+
+def _save_attachment_bytes(
+    data: bytes, filename: str, content_type: str = ""
+) -> dict[str, Any]:
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File '{filename}' exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit",
+        )
+    clean_name = _safe_filename(filename)
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    if not ctype or ctype == "application/octet-stream":
+        guessed, _ = mimetypes.guess_type(clean_name)
+        if guessed:
+            ctype = guessed.lower()
+    if not ctype:
+        ctype = "application/octet-stream"
+
+    ext = Path(clean_name).suffix.lower()
+    if not ext or len(ext) > 12:
+        guessed_ext = mimetypes.guess_extension(ctype) or ""
+        if guessed_ext == ".jpe":
+            guessed_ext = ".jpg"
+        ext = guessed_ext
+        if ext and not clean_name.lower().endswith(ext):
+            clean_name = f"{clean_name}{ext}"
+
+    att_id = uuid.uuid4().hex[:16]
+    stored_name = f"{att_id}{ext}"
+    (UPLOAD_DIR / stored_name).write_bytes(data)
+
+    is_image = ctype.startswith("image/") or ext in IMAGE_EXTS
+    return {
+        "id": att_id,
+        "filename": clean_name,
+        "stored_name": stored_name,
+        "content_type": ctype,
+        "size": len(data),
+        "is_image": is_image,
+        "url": f"/api/uploads/{stored_name}",
+    }
+
+
+def _delete_attachment_files(attachments: list[dict[str, Any]]) -> None:
+    for att in attachments or []:
+        sname = att.get("stored_name", "")
+        if not sname:
+            continue
+        p = UPLOAD_DIR / Path(sname).name
+        try:
+            if p.is_file():
+                p.unlink()
+        except Exception:
+            pass
+
+
+def _compute_email_ingest_address(gmail_addr: str, tag: str) -> str:
+    addr = (gmail_addr or "").strip()
+    t = re.sub(r"[^a-zA-Z0-9._-]", "", (tag or "thoughtbox").strip()) or "thoughtbox"
+    if "@" not in addr:
+        return ""
+    local, dom = addr.split("@", 1)
+    local = local.split("+", 1)[0]
+    return f"{local}+{t}@{dom}"
+
+
 def row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
     try:
         items = json.loads(r["items_json"] or "[]")
@@ -356,6 +442,13 @@ def row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
         tags = json.loads(r["tags_json"] or "[]")
     except Exception:
         tags = []
+    try:
+        attachments = json.loads(r["attachments_json"] or "[]")
+    except Exception:
+        attachments = []
+    for a in attachments:
+        if isinstance(a, dict) and a.get("stored_name") and not a.get("url"):
+            a["url"] = f"/api/uploads/{a['stored_name']}"
     return {
         "id": r["id"],
         "title": r["title"],
@@ -369,6 +462,7 @@ def row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
         "link_domain": r["link_domain"],
         "ai_summary": r["ai_summary"],
         "tags": tags,
+        "attachments": attachments,
         "color": r["color"],
         "pinned": bool(r["pinned"]),
         "archived": bool(r["archived"]),
@@ -681,6 +775,69 @@ def extract_plain_body(msg: email.message.Message) -> str:
     return ""
 
 
+def extract_email_attachments(msg: email.message.Message) -> list[dict[str, Any]]:
+    """Extract real image and file attachments from an email/MMS message."""
+    saved: list[dict[str, Any]] = []
+    skip_types = {
+        "application/pgp-signature",
+        "application/pkcs7-signature",
+        "application/x-pkcs7-signature",
+        "text/rfc822-headers",
+    }
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        ctype = (part.get_content_type() or "").lower()
+        disp = str(part.get("Content-Disposition") or "").lower()
+        raw_fname = part.get_filename()
+        fname = decode_mime_header(raw_fname) if raw_fname else ""
+        is_explicit_att = "attachment" in disp
+        is_image_part = ctype.startswith("image/")
+
+        if ctype in skip_types:
+            continue
+        if ctype in ("text/plain", "text/html") and not is_explicit_att:
+            continue
+        if not is_explicit_att and not is_image_part and not fname:
+            continue
+
+        payload = part.get_payload(decode=True)
+        if not payload:
+            continue
+
+        # Ignore tiny inline email logos / tracking pixels when referenced via Content-ID
+        has_cid = bool(part.get("Content-ID"))
+        if not is_explicit_att and has_cid and len(payload) < 2048:
+            continue
+        if len(payload) > MAX_UPLOAD_BYTES:
+            continue
+
+        if not fname:
+            ext = mimetypes.guess_extension(ctype) or ""
+            if ext == ".jpe":
+                ext = ".jpg"
+            fname = f"media{ext}"
+
+        try:
+            att = _save_attachment_bytes(payload, fname, ctype)
+            saved.append(att)
+        except Exception:
+            continue
+    return saved
+
+
+def clean_direct_email_body(raw: str) -> str:
+    text = (raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    # Trim standard email signature delimiter if present
+    lines = text.splitlines()
+    out = []
+    for ln in lines:
+        if ln.strip() == "--":
+            break
+        out.append(ln)
+    return "\n".join(out).strip()
+
+
 def poll_google_voice_sync() -> dict[str, Any]:
     settings = get_settings_raw()
     addr = (settings.get("gv_gmail_address") or "").strip()
@@ -688,15 +845,28 @@ def poll_google_voice_sync() -> dict[str, Any]:
     allowed_raw = (settings.get("gv_allowed_senders") or "").strip()
     allowed = {normalize_phone(x) for x in allowed_raw.split(",") if normalize_phone(x)}
 
+    email_ingest_on = settings.get("email_ingest_enabled", "1") == "1"
+    email_tag = (settings.get("email_ingest_tag") or "thoughtbox").strip() or "thoughtbox"
+    plus_addr = _compute_email_ingest_address(addr, email_tag)
+    allowed_emails = {addr.lower()} if addr else set()
+    for em in (settings.get("email_allowed_senders") or "").split(","):
+        em_clean = em.strip().lower()
+        if em_clean:
+            allowed_emails.add(em_clean)
+
     if not addr or not pw:
         return {"ok": False, "ingested": 0, "error": "Gmail address or App Password not set"}
 
     ingested_ids: list[int] = []
+    sms_ingested = 0
+    email_ingested = 0
     skipped_unallowed = 0
     try:
         imap = imaplib.IMAP4_SSL("imap.gmail.com", 993)
         imap.login(addr, pw)
         imap.select("INBOX")
+
+        # 1) Poll Google Voice SMS / MMS forwarded emails
         typ, data = imap.search(None, '(UNSEEN FROM "txt.voice.google.com")')
         if typ != "OK":
             imap.logout()
@@ -737,7 +907,8 @@ def poll_google_voice_sync() -> dict[str, Any]:
                 continue
 
             body_text = clean_google_voice_body(extract_plain_body(msg))
-            if not body_text:
+            attachments = extract_email_attachments(msg)
+            if not body_text and not attachments:
                 imap.store(num, "+FLAGS", "\\Seen")
                 continue
 
@@ -745,17 +916,22 @@ def poll_google_voice_sync() -> dict[str, Any]:
             tags = extract_hashtags(body_text)
             if "sms" not in tags:
                 tags.insert(0, "sms")
+            if attachments:
+                has_img = any(a.get("is_image") for a in attachments)
+                ftag = "image" if has_img else "file"
+                if ftag not in tags:
+                    tags.append(ftag)
             items, cleaned_body = parse_checklist_from_text(body_text)
-            kind = "checklist" if items else ("link" if url else "note")
+            kind = "checklist" if items else ("link" if url else ("file" if attachments and not cleaned_body else "note"))
 
             ts = now_iso()
             with get_db() as conn:
                 cur = conn.execute(
                     """
                     INSERT INTO notes (
-                        title, body, kind, items_json, url, tags_json,
+                        title, body, kind, items_json, url, tags_json, attachments_json,
                         color, pinned, archived, source, source_meta, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         "",
@@ -764,6 +940,7 @@ def poll_google_voice_sync() -> dict[str, Any]:
                         json.dumps(items),
                         url,
                         json.dumps(tags),
+                        json.dumps(attachments),
                         "sky",
                         0,
                         0,
@@ -776,7 +953,104 @@ def poll_google_voice_sync() -> dict[str, Any]:
                 note_id = cur.lastrowid
                 conn.commit()
             ingested_ids.append(int(note_id))
+            sms_ingested += 1
             imap.store(num, "+FLAGS", "\\Seen")
+
+        # 2) Poll Direct Email-to-ThoughtBox (e.g. yourgmail+thoughtbox@gmail.com or subject [tb])
+        if email_ingest_on and plus_addr:
+            try:
+                typ_e, data_e = imap.search(
+                    None, f'(UNSEEN OR TO "{plus_addr}" SUBJECT "[tb]")'
+                )
+                email_nums = data_e[0].split() if typ_e == "OK" and data_e and data_e[0] else []
+            except Exception:
+                email_nums = []
+
+            for num in email_nums[-25:]:
+                typ, msg_data = imap.fetch(num, "(BODY.PEEK[])")
+                if typ != "OK" or not msg_data or not msg_data[0]:
+                    continue
+                raw_bytes = msg_data[0][1]
+                if not isinstance(raw_bytes, bytes):
+                    continue
+                msg = email.message_from_bytes(raw_bytes)
+                from_hdr = decode_mime_header(msg.get("From", ""))
+                sender_email = parseaddr(from_hdr)[1].strip().lower()
+                if "txt.voice.google.com" in sender_email:
+                    continue
+                if allowed_emails and sender_email not in allowed_emails:
+                    skipped_unallowed += 1
+                    continue
+
+                to_combined = " ".join(
+                    decode_mime_header(msg.get(h, ""))
+                    for h in ("To", "Delivered-To", "X-Original-To", "Cc")
+                ).lower()
+                subj_raw = decode_mime_header(msg.get("Subject", "")).strip()
+                has_plus = plus_addr.lower() in to_combined
+                has_subj_tag = bool(re.match(r"^\s*(?:\[tb\]|#tb)\b", subj_raw, re.IGNORECASE))
+                if not has_plus and not has_subj_tag:
+                    continue
+
+                msg_id = (msg.get("Message-ID") or f"imap-email-{num.decode()}").strip()
+                with get_db() as conn:
+                    exists = conn.execute(
+                        "SELECT id FROM notes WHERE source_meta = ?", (msg_id,)
+                    ).fetchone()
+                if exists:
+                    imap.store(num, "+FLAGS", "\\Seen")
+                    continue
+
+                title = re.sub(r"^\s*(?:\[tb\]|#tb)\s*:?\s*", "", subj_raw, flags=re.IGNORECASE).strip()[:120]
+                body_text = clean_direct_email_body(extract_plain_body(msg))
+                attachments = extract_email_attachments(msg)
+                if not title and not body_text and not attachments:
+                    imap.store(num, "+FLAGS", "\\Seen")
+                    continue
+
+                url = extract_url(body_text)
+                tags = extract_hashtags(title + " " + body_text)
+                if "email" not in tags:
+                    tags.insert(0, "email")
+                if attachments:
+                    has_img = any(a.get("is_image") for a in attachments)
+                    ftag = "image" if has_img else "file"
+                    if ftag not in tags:
+                        tags.append(ftag)
+                items, cleaned_body = parse_checklist_from_text(body_text)
+                kind = "checklist" if items else ("link" if url else ("file" if attachments and not cleaned_body else "note"))
+
+                ts = now_iso()
+                with get_db() as conn:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO notes (
+                            title, body, kind, items_json, url, tags_json, attachments_json,
+                            color, pinned, archived, source, source_meta, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            title,
+                            cleaned_body,
+                            kind,
+                            json.dumps(items),
+                            url,
+                            json.dumps(tags),
+                            json.dumps(attachments),
+                            "teal",
+                            0,
+                            0,
+                            "email",
+                            msg_id,
+                            ts,
+                            ts,
+                        ),
+                    )
+                    note_id = cur.lastrowid
+                    conn.commit()
+                ingested_ids.append(int(note_id))
+                email_ingested += 1
+                imap.store(num, "+FLAGS", "\\Seen")
 
         imap.close()
         imap.logout()
@@ -789,6 +1063,8 @@ def poll_google_voice_sync() -> dict[str, Any]:
         return {
             "ok": True,
             "ingested": len(ingested_ids),
+            "sms_ingested": sms_ingested,
+            "email_ingested": email_ingested,
             "note_ids": ingested_ids,
             "skipped_unallowed": skipped_unallowed,
         }
@@ -930,6 +1206,9 @@ class SettingsUpdate(BaseModel):
     gv_app_password: Optional[str] = None
     gv_allowed_senders: Optional[str] = None
     gv_poll_seconds: Optional[int] = None
+    email_ingest_enabled: Optional[bool] = None
+    email_ingest_tag: Optional[str] = None
+    email_allowed_senders: Optional[str] = None
     google_timezone: Optional[str] = None
     gcal_webhook_url: Optional[str] = None
     web_password: Optional[str] = None
@@ -1078,13 +1357,15 @@ async def list_notes(
     params: list[Any] = [1 if archived else 0]
     if pinned_only:
         sql += " AND pinned = 1"
-    if kind in ("note", "checklist", "link"):
+    if kind == "file":
+        sql += " AND attachments_json != '[]' AND attachments_json != ''"
+    elif kind in ("note", "checklist", "link"):
         sql += " AND kind = ?"
         params.append(kind)
     if q.strip():
         like = f"%{q.strip()}%"
-        sql += " AND (title LIKE ? OR body LIKE ? OR url LIKE ? OR link_title LIKE ? OR ai_summary LIKE ? OR tags_json LIKE ? OR items_json LIKE ?)"
-        params.extend([like] * 7)
+        sql += " AND (title LIKE ? OR body LIKE ? OR url LIKE ? OR link_title LIKE ? OR ai_summary LIKE ? OR tags_json LIKE ? OR items_json LIKE ? OR attachments_json LIKE ?)"
+        params.extend([like] * 8)
     sql += " ORDER BY pinned DESC, updated_at DESC LIMIT 250"
 
     with get_db() as conn:
@@ -1239,13 +1520,206 @@ async def update_note(note_id: int, payload: NoteUpdate, bg: BackgroundTasks):
     return {"ok": True, "note": row_to_dict(updated)}
 
 
+@app.post("/api/notes/upload")
+async def create_note_with_files(
+    bg: BackgroundTasks,
+    files: list[UploadFile] = File(...),
+    title: str = Form(""),
+    body: str = Form(""),
+    color: str = Form("default"),
+    source: str = Form("web"),
+):
+    body = (body or "").strip()
+    title = (title or "").strip()
+    url = extract_url(body)
+    items: list[dict[str, Any]] = []
+    if body:
+        parsed_items, rem = parse_checklist_from_text(body)
+        if parsed_items:
+            items = parsed_items
+            body = rem
+
+    attachments: list[dict[str, Any]] = []
+    for uf in files:
+        raw = await uf.read()
+        if not raw:
+            continue
+        att = _save_attachment_bytes(raw, uf.filename or "file", uf.content_type or "")
+        attachments.append(att)
+
+    if not title and not body and not items and not url and not attachments:
+        raise HTTPException(status_code=400, detail="Note cannot be empty")
+
+    kind = "checklist" if items else ("link" if url else ("file" if attachments and not body else "note"))
+    tags = extract_hashtags(title + " " + body)
+    if attachments:
+        has_img = any(a.get("is_image") for a in attachments)
+        ftag = "image" if has_img else "file"
+        if ftag not in tags:
+            tags.append(ftag)
+
+    clean_color = color if color in VALID_COLORS else "default"
+    ts = now_iso()
+
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO notes (
+                title, body, kind, items_json, url, link_domain, tags_json, attachments_json,
+                color, pinned, archived, source, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+            """,
+            (
+                title,
+                body,
+                kind,
+                json.dumps(items),
+                url,
+                urlparse(url).netloc.lower().removeprefix("www.") if url else "",
+                json.dumps(tags[:12]),
+                json.dumps(attachments),
+                clean_color,
+                source or "web",
+                ts,
+                ts,
+            ),
+        )
+        note_id = cur.lastrowid
+        conn.commit()
+        row = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+
+    settings = get_settings_raw()
+    if url or (body and settings.get("gemini_enabled") == "1" and settings.get("gemini_api_key")):
+        bg.add_task(enrich_note_task, int(note_id))
+
+    return {"ok": True, "note": row_to_dict(row)}
+
+
+@app.post("/api/notes/{note_id}/attachments")
+async def add_note_attachments(note_id: int, files: list[UploadFile] = File(...)):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Note not found")
+        cur_note = row_to_dict(row)
+
+    new_atts: list[dict[str, Any]] = []
+    for uf in files:
+        raw = await uf.read()
+        if not raw:
+            continue
+        new_atts.append(_save_attachment_bytes(raw, uf.filename or "file", uf.content_type or ""))
+
+    if not new_atts:
+        raise HTTPException(status_code=400, detail="No non-empty files uploaded")
+
+    merged = list(cur_note["attachments"]) + new_atts
+    tags = list(cur_note["tags"])
+    has_img = any(a.get("is_image") for a in new_atts)
+    ftag = "image" if has_img else "file"
+    if ftag not in tags:
+        tags.append(ftag)
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE notes SET attachments_json = ?, tags_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(merged), json.dumps(tags[:12]), now_iso(), note_id),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+    return {"ok": True, "note": row_to_dict(updated)}
+
+
+@app.delete("/api/notes/{note_id}/attachments/{att_id}")
+async def delete_note_attachment(note_id: int, att_id: str):
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Note not found")
+        cur_note = row_to_dict(row)
+
+    kept = []
+    removed = []
+    for a in cur_note["attachments"]:
+        if a.get("id") == att_id:
+            removed.append(a)
+        else:
+            kept.append(a)
+
+    if not removed:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+
+    _delete_attachment_files(removed)
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE notes SET attachments_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(kept), now_iso(), note_id),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+    return {"ok": True, "note": row_to_dict(updated)}
+
+
+SAFE_INLINE_MIMES = {
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/bmp",
+    "application/pdf",
+    "text/plain",
+}
+
+
+@app.get("/api/uploads/{stored_name}")
+async def serve_upload(stored_name: str, download: int = 0, name: str = ""):
+    safe = Path(stored_name).name
+    if safe != stored_name or not safe or safe.startswith("."):
+        raise HTTPException(status_code=400, detail="Invalid file name")
+    target = (UPLOAD_DIR / safe).resolve()
+    if target.parent != UPLOAD_DIR.resolve() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    ctype, _ = mimetypes.guess_type(str(target))
+    media_type = ctype or "application/octet-stream"
+    dl_name = _safe_filename(name) if name else safe
+    allow_inline = (
+        not download
+        and (
+            media_type in SAFE_INLINE_MIMES
+            or media_type.startswith(("audio/", "video/"))
+        )
+    )
+    if not allow_inline:
+        return FileResponse(
+            target,
+            media_type=media_type,
+            filename=dl_name,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+    return FileResponse(
+        target,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{dl_name}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.delete("/api/notes/{note_id}")
 async def delete_note(note_id: int):
     with get_db() as conn:
-        cur = conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+        row = conn.execute("SELECT attachments_json FROM notes WHERE id = ?", (note_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Note not found")
+        try:
+            atts = json.loads(row["attachments_json"] or "[]")
+        except Exception:
+            atts = []
+        conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
         conn.commit()
-    if cur.rowcount == 0:
-        raise HTTPException(status_code=404, detail="Note not found")
+    _delete_attachment_files(atts)
     return {"ok": True}
 
 
@@ -1286,6 +1760,13 @@ async def get_settings():
         "gv_last_poll": s.get("gv_last_poll", ""),
         "gv_last_error": s.get("gv_last_error", ""),
         "gv_ingested_count": int(s.get("gv_ingested_count", "0") or 0),
+        "email_ingest_enabled": s.get("email_ingest_enabled", "1") == "1",
+        "email_ingest_tag": s.get("email_ingest_tag", "thoughtbox") or "thoughtbox",
+        "email_allowed_senders": s.get("email_allowed_senders", ""),
+        "email_ingest_address": _compute_email_ingest_address(
+            s.get("gv_gmail_address", ""),
+            s.get("email_ingest_tag", "thoughtbox"),
+        ),
         "google_timezone": s.get("google_timezone", "America/New_York"),
         "gcal_webhook_url": s.get("gcal_webhook_url", ""),
         "gcal_webhook_configured": bool((s.get("gcal_webhook_url") or "").strip()),
@@ -1311,6 +1792,13 @@ async def update_settings(payload: SettingsUpdate):
         set_setting("gv_allowed_senders", payload.gv_allowed_senders.strip())
     if payload.gv_poll_seconds is not None:
         set_setting("gv_poll_seconds", str(max(15, min(600, payload.gv_poll_seconds))))
+    if payload.email_ingest_enabled is not None:
+        set_setting("email_ingest_enabled", "1" if payload.email_ingest_enabled else "0")
+    if payload.email_ingest_tag is not None:
+        clean_tag = re.sub(r"[^a-zA-Z0-9._-]", "", payload.email_ingest_tag.strip()) or "thoughtbox"
+        set_setting("email_ingest_tag", clean_tag)
+    if payload.email_allowed_senders is not None:
+        set_setting("email_allowed_senders", payload.email_allowed_senders.strip())
     if payload.google_timezone is not None and payload.google_timezone.strip():
         set_setting("google_timezone", payload.google_timezone.strip())
     if payload.gcal_webhook_url is not None:

@@ -5,6 +5,7 @@ import QtQuick.Controls as Controls
 Rectangle {
     id: card
     property var note: ({})
+    property string baseUrl: "http://localhost:8090"
     property bool justCopied: false
 
     signal copyRequested(string text)
@@ -175,6 +176,76 @@ Rectangle {
             }
         }
 
+        // Attachments (Images & Files)
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 6
+            visible: Boolean(note.attachments && note.attachments.length > 0)
+
+            Repeater {
+                model: note.attachments || []
+                delegate: Item {
+                    Layout.fillWidth: true
+                    implicitHeight: modelData.is_image ? 140 : 30
+
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: Boolean(modelData.is_image)
+                        radius: 8
+                        color: "#22000000"
+                        border.color: imgHover.containsMouse ? "#00d4ff" : "#26ffffff"
+                        border.width: 1
+                        clip: true
+
+                        Image {
+                            anchors.fill: parent
+                            anchors.margins: 1
+                            source: card.baseUrl + (modelData.url || ("/api/uploads/" + modelData.stored_name))
+                            fillMode: Image.PreserveAspectCrop
+                            asynchronous: true
+                            cache: true
+                        }
+
+                        MouseArea {
+                            id: imgHover
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Qt.openUrlExternally(card.baseUrl + (modelData.url || ("/api/uploads/" + modelData.stored_name)))
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: !Boolean(modelData.is_image)
+                        radius: 7
+                        color: "#1a000000"
+                        border.color: fileHover.containsMouse ? "#00d4ff" : "#26ffffff"
+                        border.width: 1
+
+                        Controls.Label {
+                            anchors.fill: parent
+                            anchors.leftMargin: 8
+                            anchors.rightMargin: 8
+                            verticalAlignment: Text.AlignVCenter
+                            text: "📄 " + (modelData.filename || "attachment")
+                            font.pixelSize: 12
+                            color: "#dce4f5"
+                            elide: Text.ElideRight
+                        }
+
+                        MouseArea {
+                            id: fileHover
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Qt.openUrlExternally(card.baseUrl + (modelData.url || ("/api/uploads/" + modelData.stored_name)) + "?download=1")
+                        }
+                    }
+                }
+            }
+        }
+
         // Selectable Note Body (native highlight + Ctrl+C!)
         TextEdit {
             Layout.fillWidth: true
@@ -265,7 +336,7 @@ Rectangle {
             spacing: 4
 
             Controls.Label {
-                text: (note.source === "sms" ? "📱 SMS" : (note.source === "google-keep" ? "📥 Keep" : ""))
+                text: (note.source === "sms" ? "📱 SMS" : (note.source === "email" ? "✉️ Email" : (note.source === "google-keep" ? "📥 Keep" : "")))
                 font.pixelSize: 11
                 color: "#8b98b8"
             }

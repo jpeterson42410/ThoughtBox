@@ -170,7 +170,7 @@ def test_notes_crud_and_checklist_parsing(app_module):
     with TestClient(mod.app) as client:
         r_health = client.get("/api/health")
         assert r_health.status_code == 200
-        assert r_health.json()["version"] == "1.1.0"
+        assert r_health.json()["version"] == "1.2.0"
 
         r = client.post("/api/notes", json={"title": "Groceries", "body": "- Milk\n- Eggs #errands", "color": "teal"})
         assert r.status_code == 200
@@ -196,3 +196,80 @@ def test_frontend_js_bug_regressions():
     assert 'confirm("Delete' not in src
     assert "safeHttpUrl" in src
     assert "taskStatusMsg\").innerHTML" not in src
+
+
+def test_attachments_upload_serve_security_and_cleanup(app_module):
+    mod = app_module
+    with TestClient(mod.app) as client:
+        # Upload image + HTML file with a new note
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        html_bytes = b"<script>alert(1)</script>"
+        r = client.post(
+            "/api/notes/upload",
+            data={"title": "Files", "body": "Attached docs", "color": "teal"},
+            files=[
+                ("files", ("photo.png", png_bytes, "image/png")),
+                ("files", ("payload.html", html_bytes, "text/html")),
+            ],
+        )
+        assert r.status_code == 200
+        note = r.json()["note"]
+        assert len(note["attachments"]) == 2
+        png_att = next(a for a in note["attachments"] if a["filename"] == "photo.png")
+        html_att = next(a for a in note["attachments"] if a["filename"] == "payload.html")
+
+        # Safe raster image served inline with nosniff
+        r_png = client.get(png_att["url"])
+        assert r_png.status_code == 200
+        assert r_png.headers.get("x-content-type-options") == "nosniff"
+        assert "inline" in r_png.headers.get("content-disposition", "").lower()
+
+        # Active HTML forced to attachment download (never inline XSS)
+        r_html = client.get(html_att["url"])
+        assert r_html.status_code == 200
+        assert r_html.headers.get("x-content-type-options") == "nosniff"
+        assert "attachment" in r_html.headers.get("content-disposition", "").lower()
+
+        # Add another attachment to existing note
+        r_add = client.post(
+            f"/api/notes/{note['id']}/attachments",
+            files=[("files", ("notes.txt", b"hello world", "text/plain"))],
+        )
+        assert r_add.status_code == 200
+        assert len(r_add.json()["note"]["attachments"]) == 3
+
+        # Delete single attachment removes file from disk
+        stored_html = mod.UPLOAD_DIR / html_att["stored_name"]
+        assert stored_html.is_file()
+        r_del_att = client.delete(f"/api/notes/{note['id']}/attachments/{html_att['id']}")
+        assert r_del_att.status_code == 200
+        assert not stored_html.exists()
+
+        # Deleting note cleans up remaining attachment files
+        stored_png = mod.UPLOAD_DIR / png_att["stored_name"]
+        assert stored_png.is_file()
+        r_del_note = client.delete(f"/api/notes/{note['id']}")
+        assert r_del_note.status_code == 200
+        assert not stored_png.exists()
+
+
+def test_email_ingest_helpers_and_settings(app_module):
+    mod = app_module
+    assert mod._compute_email_ingest_address("user@gmail.com", "thoughtbox") == "user+thoughtbox@gmail.com"
+    assert "signature" not in mod.clean_direct_email_body("Hello note\n-- \nMy signature")
+
+    with TestClient(mod.app) as client:
+        r = client.post(
+            "/api/settings",
+            json={
+                "gv_gmail_address": "alice@gmail.com",
+                "email_ingest_enabled": True,
+                "email_ingest_tag": "tb_inbox",
+                "email_allowed_senders": "alice@gmail.com",
+            },
+        )
+        assert r.status_code == 200
+        s = r.json()["settings"]
+        assert s["email_ingest_enabled"] is True
+        assert s["email_ingest_tag"] == "tb_inbox"
+        assert s["email_ingest_address"] == "alice+tb_inbox@gmail.com"

@@ -6,7 +6,7 @@
   <title>ThoughtBox</title>
   <link rel="manifest" href="/static/manifest.webmanifest" />
   <meta name="theme-color" content="#0d111b" />
-  <link rel="stylesheet" href="/static/app.css" />
+  <link rel="stylesheet" href="/static/app.css?v=2" />
 </head>
 <body>
   <header class="topbar">
@@ -25,12 +25,15 @@
   <main class="container">
     <section class="composer" id="composer">
       <input id="newTitle" type="text" placeholder="Title (optional)" />
-      <textarea id="newBody" rows="3" placeholder="Take a note, paste a URL, or start lines with - for a checklist... (Ctrl+Enter to save)"></textarea>
+      <textarea id="newBody" rows="3" placeholder="Take a note, paste a URL or screenshot (Ctrl+V), drop files, or start lines with - for a checklist..."></textarea>
+      <div id="composerFiles" class="staged-files hidden"></div>
+      <input id="newFilesInput" type="file" multiple hidden />
       <div class="composer-bar">
         <div class="colors" id="composerColors"></div>
         <div class="composer-btns">
-          <button id="checklistModeBtn" class="btn ghost small" title="Toggle checklist helper">☑ Checklist</button>
-          <button id="saveNoteBtn" class="btn primary">Save</button>
+          <button id="attachBtn" type="button" class="btn ghost small" title="Attach image or file">📎 Attach</button>
+          <button id="checklistModeBtn" type="button" class="btn ghost small" title="Toggle checklist helper">☑ Checklist</button>
+          <button id="saveNoteBtn" type="button" class="btn primary">Save</button>
         </div>
       </div>
     </section>
@@ -38,6 +41,7 @@
     <section class="filters" id="filterBar">
       <button class="chip active" data-filter="all">All</button>
       <button class="chip" data-filter="pinned">📌 Pinned</button>
+      <button class="chip" data-filter="file">📎 Files</button>
       <button class="chip" data-filter="link">🔗 Links</button>
       <button class="chip" data-filter="checklist">☑ Lists</button>
       <div id="tagChips" class="tag-chips"></div>
@@ -55,12 +59,15 @@
       </div>
       <textarea id="editBody" rows="6" placeholder="Note text..."></textarea>
       <div id="editChecklistWrap" class="edit-checklist"></div>
+      <div id="editAttachmentsWrap" class="edit-attachments"></div>
+      <input id="editAddFileInput" type="file" multiple hidden />
       <div class="edit-meta">
         <input id="editTags" type="text" placeholder="Tags (comma-separated)" />
         <div class="colors" id="editColors"></div>
       </div>
       <div class="modal-foot">
         <div class="left-btns">
+          <button id="editAttachBtn" type="button" class="btn ghost small">📎 Add File</button>
           <button id="editEnrichBtn" class="btn ghost small">✦ AI Tag / Unfurl</button>
           <button id="editCopyBtn" class="btn ghost small">📋 Copy</button>
           <button id="editArchiveBtn" class="btn ghost small">Archive</button>
@@ -94,9 +101,9 @@
       </div>
 
       <div class="settings-section">
-        <h3>📱 Google Voice SMS-to-Note</h3>
-        <p class="hint">Polls Gmail IMAP for forwarded Google Voice texts from your whitelisted cell number(s).</p>
-        <label class="row-check"><input type="checkbox" id="setGvEnabled" /> Poll Gmail for Google Voice texts</label>
+        <h3>📱 Google Voice SMS &amp; ✉️ Email-to-ThoughtBox</h3>
+        <p class="hint">Polls Gmail IMAP for forwarded Google Voice texts/MMS <strong>and</strong> direct emails with screenshots or files.</p>
+        <label class="row-check"><input type="checkbox" id="setGvEnabled" /> Poll Gmail for Google Voice texts &amp; direct emails</label>
         <div class="field-row">
           <input id="setGvEmail" type="email" placeholder="Gmail address receiving Google Voice forwards" />
           <input id="setGvPass" type="password" placeholder="Gmail 16-char App Password" />
@@ -105,8 +112,16 @@
           <input id="setGvSenders" type="text" placeholder="Whitelisted cell number(s), e.g. 9195551234" />
           <input id="setGvInterval" type="number" min="15" max="600" value="30" placeholder="Poll sec" style="max-width:110px" />
         </div>
+        <label class="row-check"><input type="checkbox" id="setEmailIngestEnabled" /> Import direct emails &amp; file attachments sent to my ThoughtBox address (or subject starting with <code>[tb]</code>)</label>
+        <div class="copy-addr-row" id="emailIngestAddrWrap">
+          <code id="emailIngestAddr" class="addr-code">Save your Gmail address first</code>
+          <button id="copyEmailAddrBtn" type="button" class="btn ghost small">📋 Copy Address</button>
+        </div>
+        <div class="field-row">
+          <input id="setEmailSenders" type="text" placeholder="Extra allowed sender emails (optional; your own Gmail is always allowed)" />
+        </div>
         <div class="settings-actions">
-          <button id="pollGvBtn" class="btn ghost small">↻ Poll SMS Now</button>
+          <button id="pollGvBtn" class="btn ghost small">↻ Poll Gmail Now</button>
           <span id="gvStatus" class="hint"></span>
         </div>
       </div>
@@ -165,7 +180,24 @@
     </div>
   </div>
 
+  <!-- Image Lightbox Modal -->
+  <div id="lightboxModal" class="modal hidden">
+    <div class="modal-card lightbox-card">
+      <div class="modal-head">
+        <span id="lightboxTitle" class="lightbox-title"></span>
+        <div class="left-btns">
+          <a id="lightboxOpen" class="btn ghost small" target="_blank" rel="noopener">↗ Open</a>
+          <a id="lightboxDownload" class="btn primary small" download>⬇ Download</a>
+          <button id="closeLightboxBtn" class="btn ghost small">✕</button>
+        </div>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightboxImg" alt="Attachment preview" />
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=2"></script>
 </body>
 </html>

@@ -4,7 +4,7 @@
     "Id": "org.mylett.thoughtbox",
     "Name": "ThoughtBox",
     "Description": "Native Keep + Karakeep + Google Voice SMS notes widget with instant copy & paste",
-    "Version": "1.1.0",
+    "Version": "1.2.0",
     "License": "MIT",
     "Icon": "contents/images/thoughtbox.svg",
     "Authors": [

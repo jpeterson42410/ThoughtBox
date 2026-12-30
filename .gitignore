@@ -10,3 +10,4 @@ backend/data/
 .thoughtbox.key
 .env
 .DS_Store
+dist/
