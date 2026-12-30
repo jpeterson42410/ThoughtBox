@@ -13,7 +13,7 @@ srpm:
 	OUTDIR=$$(mkdir -p "$(outdir)" && cd "$(outdir)" && pwd); \
 	TMPDIR=$$(mktemp -d); \
 	trap 'rm -rf "$$TMPDIR"' EXIT; \
-	if [ -d .git ]; then \
+	if [ -d .git ] && command -v git >/dev/null 2>&1; then \
 		git -c safe.directory='*' archive --format=tar.gz --prefix="$${PREFIX}/" HEAD -o "$$TMPDIR/$${TARBALL}"; \
 	else \
 		tar --exclude=.git --exclude=dist --exclude=__pycache__ --exclude='*.pyc' \
