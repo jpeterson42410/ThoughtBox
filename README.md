@@ -47,6 +47,13 @@ systemctl daemon-reload && systemctl enable --now thoughtbox.service
 
 ## Install the KDE Plasma 6 Widget
 
+### Option A: Fedora Linux (COPR — Recommended)
+```bash
+sudo dnf copr enable valhallatechrecovery/vtr-plasma-tools
+sudo dnf install thoughtbox
+```
+
+### Option B: From Source
 ```bash
 chmod +x install-plasmoid.sh
 ./install-plasmoid.sh
