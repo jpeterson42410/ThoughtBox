@@ -117,17 +117,28 @@ async function loadNotes() {
 function renderTags() {
   const wrap = $("tagChips");
   wrap.innerHTML = "";
-  state.tags.slice(0, 16).forEach(({ tag, count }) => {
+  const btn = $("tagsBtn");
+  const open = !wrap.classList.contains("hidden");
+  btn.textContent = `🏷 ${state.activeTag ? "#" + state.activeTag : "Tags"} ${open ? "▴" : "▾"}`;
+  btn.classList.toggle("active", !!state.activeTag);
+  btn.setAttribute("aria-expanded", String(open));
+  state.tags.forEach(({ tag, count }) => {
     const b = document.createElement("button");
     b.className = "chip" + (state.activeTag === tag ? " active" : "");
     b.textContent = `#${tag} (${count})`;
     b.onclick = () => {
       state.activeTag = state.activeTag === tag ? "" : tag;
+      wrap.classList.add("hidden");
       loadNotes();
     };
     wrap.appendChild(b);
   });
 }
+
+$("tagsBtn").onclick = () => {
+  $("tagChips").classList.toggle("hidden");
+  renderTags();
+};
 
 function renderGrid() {
   const grid = $("notesGrid");
@@ -672,10 +683,11 @@ $("archiveToggle").onclick = () => {
   loadNotes();
 };
 
-document.querySelectorAll("#filterBar > .chip").forEach((btn) => {
+document.querySelectorAll("#filterBar > .chip[data-filter]").forEach((btn) => {
   btn.onclick = () => {
-    document.querySelectorAll("#filterBar > .chip").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll("#filterBar > .chip[data-filter]").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
+    if (btn.dataset.filter === "all") state.activeTag = "";
     state.filter = btn.dataset.filter;
     loadNotes();
   };

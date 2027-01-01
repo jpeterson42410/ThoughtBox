@@ -17,6 +17,7 @@ PlasmoidItem {
     property bool showArchived: false
     property string activeFilter: "all"
     property string activeTag: ""
+    property bool showTags: false
     property string searchQuery: ""
     property string composerColor: "default"
     property var editingNote: null
@@ -866,8 +867,46 @@ PlasmoidItem {
                             }
                         }
 
+                        // Tags button: opens the full tag list below
+                        Rectangle {
+                            implicitWidth: tagsLbl.implicitWidth + 16
+                            implicitHeight: 24
+                            radius: 12
+                            color: root.activeTag !== "" ? "#2600f5a0" : "#182033"
+                            border.color: root.activeTag !== "" ? "#00f5a0" : "#2a3552"
+                            Controls.Label {
+                                id: tagsLbl
+                                anchors.centerIn: parent
+                                text: "🏷 " + (root.activeTag !== "" ? "#" + root.activeTag : "Tags") + (root.showTags ? " ▴" : " ▾")
+                                font.pixelSize: 11
+                                color: root.activeTag !== "" ? "#00f5a0" : "#b4c1de"
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.showTags = !root.showTags
+                            }
+                        }
+                    }
+                }
+
+                // Full tag list (scrolls when long)
+                Flickable {
+                    Layout.fillWidth: true
+                    visible: root.showTags
+                    implicitHeight: Math.min(tagFlow.implicitHeight, 140)
+                    contentHeight: tagFlow.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    Controls.ScrollBar.vertical: Controls.ScrollBar {}
+
+                    Flow {
+                        id: tagFlow
+                        width: parent.width
+                        spacing: 5
+
                         Repeater {
-                            model: root.tagsList.slice(0, 12)
+                            model: root.tagsList
                             delegate: Rectangle {
                                 implicitWidth: tLbl.implicitWidth + 14
                                 implicitHeight: 24
@@ -877,7 +916,7 @@ PlasmoidItem {
                                 Controls.Label {
                                     id: tLbl
                                     anchors.centerIn: parent
-                                    text: "#" + modelData.tag
+                                    text: "#" + modelData.tag + " (" + modelData.count + ")"
                                     font.pixelSize: 11
                                     color: root.activeTag === modelData.tag ? "#00f5a0" : "#9aa8c7"
                                 }
@@ -887,6 +926,7 @@ PlasmoidItem {
                                     onClicked: {
                                         root.activeTag = (root.activeTag === modelData.tag) ? "" : modelData.tag
                                         root.activeFilter = "all"
+                                        root.showTags = false
                                         root.loadNotes()
                                     }
                                 }
