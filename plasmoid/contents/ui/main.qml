@@ -590,7 +590,7 @@ PlasmoidItem {
                         Controls.TextArea {
                             id: editBodyArea
                             width: editScroll.availableWidth
-                            wrapMode: TextArea.Wrap
+                            wrapMode: TextEdit.Wrap
                             placeholderText: "Note text (Ctrl+C / Ctrl+V works natively)"
                             text: root.editingNote ? (root.editingNote.body || "") : ""
                             selectByMouse: true
@@ -728,7 +728,7 @@ PlasmoidItem {
                             Layout.fillWidth: true
                             Layout.maximumHeight: 110
                             placeholderText: "Capture a thought, paste a URL, or start lines with - for a checklist... (Ctrl+Enter)"
-                            wrapMode: TextArea.Wrap
+                            wrapMode: TextEdit.Wrap
                             selectByMouse: true
                             font.pixelSize: 13
                             background: Item {}
